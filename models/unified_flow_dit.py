@@ -881,11 +881,12 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         """Split parameters into clean `muon_adam_readout` & scoped zero-decay groups.
 
         Component Adam/base LR overrides in `[model]` (set `0` to freeze cleanly):
-          `trunk_lr`, `cond_bridge_lr`, `mask_expert_lr`, `scene_lr`, `imprint3d_lr`.
+          `trunk_lr`, `cond_bridge_lr`, `mask_expert_lr`, `scene_lr`, `imprint3d_lr`, `coop_lr`.
         Component Muon LRs scale proportionally with `muon_lr / optimizer.lr` by default
-        (so e.g. `trunk_lr = 0.25 * lr` also gives `trunk` 0.25x Muon LR while `imprint3d`
-        runs at 1.0x Muon LR!), and may be overridden explicitly via `trunk_muon_lr`,
-        `cond_bridge_muon_lr`, `mask_expert_muon_lr`, `scene_muon_lr`, `imprint3d_muon_lr`.
+        (so e.g. `trunk_lr = 0.25 * lr` also gives `trunk` 0.25x Muon LR while `imprint3d`,
+        `scene`, and `scene_blob_bridge` run at 1.0x Muon LR!), and may be overridden explicitly via
+        `trunk_muon_lr`, `cond_bridge_muon_lr`, `mask_expert_muon_lr`, `scene_muon_lr`,
+        `imprint3d_muon_lr`, `coop_muon_lr`.
         """
         base_lr = float(self.config['optimizer']['lr'])
         muon_lr = self.model_config.get('muon_lr') or self.config['optimizer'].get('muon_lr')
@@ -895,12 +896,14 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         me_lr = self.model_config.get('mask_expert_lr', None)
         sc_lr = self.model_config.get('scene_lr', None)
         i3d_lr = self.model_config.get('imprint3d_lr', None)
+        coop_lr = self.model_config.get('coop_lr', None)
         comp_muon_overrides = {
             'trunk': self.model_config.get('trunk_muon_lr', None),
             'cond_bridge': self.model_config.get('cond_bridge_muon_lr', None),
             'mask_experts': self.model_config.get('mask_expert_muon_lr', None),
             'scene': self.model_config.get('scene_muon_lr', None),
             'imprint3d': self.model_config.get('imprint3d_muon_lr', None),
+            'coop': self.model_config.get('coop_muon_lr', None),
         }
         default_wd = float(self.config['optimizer'].get('weight_decay', 0.0))
 
@@ -912,13 +915,19 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             name = getattr(p, 'original_name', '')
             low = name.lower()
 
-            # Freeze subpaths inactive in the pipeline forward (find_enabled=False, no scene_cond)
-            if '.find_attn.' in low or '.scene_fusion.' in low:
+            # Freeze subpaths inactive in the pipeline forward (only .find_gain is unused when find_enabled=False!)
+            if '.find_gain' in low:
+                p.requires_grad_(False)
+                continue
+            if ('.scene_fusion.' in low or '.scene_fusers.' in low) and (sc_lr is None or float(sc_lr) == 0.0):
                 p.requires_grad_(False)
                 continue
 
             # Resolve component tag & base LR (0 -> freeze!)
-            if low.startswith('cond_bridge.'):
+            if low.startswith('cond_bridge.scene_fusers.'):
+                comp_tag = 'scene'
+                comp_lr = 0.0 if sc_lr is None else float(sc_lr)
+            elif low.startswith('cond_bridge.'):
                 comp_tag = 'cond_bridge'
                 comp_lr = base_lr if cb_lr is None else float(cb_lr)
             elif low.startswith('mask_experts.'):
@@ -927,7 +936,10 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             elif low.startswith(('scene_encoder.', 'scene_conditioners.')):
                 comp_tag = 'scene'
                 comp_lr = 0.0 if sc_lr is None else float(sc_lr)
-            elif low.startswith(('imprint3d_encoder.', 'imprint3d_injectors.', 'imprint3d_subpredictor.')):
+            elif low.startswith('scene_blob_bridge.'):
+                comp_tag = 'coop'
+                comp_lr = base_lr if coop_lr is None else float(coop_lr)
+            elif low.startswith(('imprint3d_encoder.', 'imprint3d_injectors.', 'imprint3d_subpredictor.', 'imprint3d_looseness_embed.')):
                 comp_tag = 'imprint3d'
                 comp_lr = base_lr if i3d_lr is None else float(i3d_lr)
             else:
@@ -944,18 +956,24 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             is_readout = (
                 is_lora_b
                 or low.endswith('.out_proj.weight')
+                or low.endswith('.s2b_out_proj.weight')
+                or low.endswith('.b2s_out_proj.weight')
+                or low.endswith('.b2s_global_proj.weight')
+                or low.endswith('.s2b_film.weight')
+                or low.endswith('.global_ada.weight')
                 or low.endswith('.head.weight')
                 or low.startswith('patch_out.')
                 or low.startswith('final_ada.')
                 or '.time_mod.' in low
                 or '.time_looseness_mod.' in low
                 or '.looseness_mod.' in low
+                or '.slot_geom_proj.' in low
             )
             is_no_decay = (
                 p.ndim < 2
                 or is_lora_a
                 or is_lora_b
-                or comp_tag in ('mask_experts', 'imprint3d', 'scene')
+                or comp_tag in ('mask_experts', 'imprint3d', 'scene', 'coop')
                 or any(k in low for k in NO_DECAY_KEYWORDS)
             )
             use_muon = (p.ndim == 2) and (not is_readout) and (

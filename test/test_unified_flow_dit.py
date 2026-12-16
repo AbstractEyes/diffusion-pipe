@@ -714,6 +714,50 @@ def test_differential_muon_lrs_for_core_imprint3d():
     print('test_differential_muon_lrs_for_core_imprint3d OK')
 
 
+def test_differential_muon_lrs_for_scene_blob_bridge():
+    """Verify differential Muon LR scaling for ZeroBornSceneBlobBridge + Scene + CoreImprint3D."""
+    from geofractal.model.unified_flow_dit import (
+        CoreImprint3DConfig,
+        LuciaSceneDocumentEncoderConfig,
+        SceneBlobBridgeConfig,
+    )
+
+    cfg = _tiny_config(with_bridge=True, with_mask_expert=False)
+    cfg['optimizer'] = {'type': 'muon_adam_readout', 'lr': 2e-4, 'muon_lr': 6e-4, 'weight_decay': 0.0}
+    cfg['model']['trunk_lr'] = 5e-5
+    cfg['model']['imprint3d_lr'] = 2e-4
+    cfg['model']['scene_lr'] = 1.5e-4
+    cfg['model']['coop_lr'] = 2.5e-4
+    pipe = UnifiedFlowDiTPipeline(cfg)
+    pipe.load_diffusion_model()
+    pipe.transformer.attach_scene_encoder(
+        LuciaSceneDocumentEncoderConfig(input_dim=32, scene_dim=64, num_layers=1, num_heads=4)
+    )
+    pipe.transformer.attach_imprint3d(CoreImprint3DConfig(inner_dim=64, patch_size=2, encoder_layers=1))
+    pipe.transformer.attach_scene_blob_bridge(
+        SceneBlobBridgeConfig(imprint3d_dim=64, scene_dim=64, num_heads=4, max_clusters=4)
+    )
+    for name, p in pipe.transformer.named_parameters():
+        p.original_name = name
+
+    groups = pipe.get_param_groups(list(pipe.transformer.parameters()))
+    seen = {(round(g['lr'], 8), bool(g['muon']), float(g['weight_decay'])) for g in groups}
+    assert (2.5e-4, False, 0.0) in seen, f'Missing coop Adam 2.5e-4 in {seen}'
+    assert (7.5e-4, True, 0.0) in seen, f'Missing coop Muon 7.5e-4 in {seen}'
+    assert (1.5e-4, False, 0.0) in seen, f'Missing scene Adam 1.5e-4 in {seen}'
+    assert (4.5e-4, True, 0.0) in seen, f'Missing scene Muon 4.5e-4 in {seen}'
+    for g in groups:
+        if g['muon']:
+            for p in g['params']:
+                nm = getattr(p, 'original_name', '').lower()
+                assert not nm.endswith('.s2b_out_proj.weight'), f's2b_out_proj leaked into Muon: {nm}'
+                assert not nm.endswith('.b2s_out_proj.weight'), f'b2s_out_proj leaked into Muon: {nm}'
+                assert not nm.endswith('.b2s_global_proj.weight'), f'b2s_global_proj leaked into Muon: {nm}'
+                assert not nm.endswith('.s2b_film.weight'), f's2b_film leaked into Muon: {nm}'
+                assert '.slot_geom_proj.' not in nm, f'slot_geom_proj leaked into Muon: {nm}'
+    print('test_differential_muon_lrs_for_scene_blob_bridge OK')
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
@@ -724,6 +768,7 @@ ALL = [
     test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity,
     test_bfloat16_trunk_with_fp32_readout_and_mask_experts,
     test_differential_muon_lrs_for_core_imprint3d,
+    test_differential_muon_lrs_for_scene_blob_bridge,
 ]
 
 if __name__ == '__main__':
