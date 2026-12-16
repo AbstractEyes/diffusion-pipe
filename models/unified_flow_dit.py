@@ -442,13 +442,15 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     use_cond=bool(spec.get('use_cond', True)),
                 )
 
-        # Apply storage dtypes while keeping readout, norms, and mask_experts in high precision
+        # Apply storage dtypes while keeping readout, patch/time, and mask_experts in float32
         dtype = self.model_config['dtype']
         transformer_dtype = self.model_config.get('transformer_dtype', dtype)
         for name, p in model.named_parameters():
             if name.startswith('mask_experts.'):
                 p.data = p.data.to(self.mask_expert_dtype)
-            elif any(k in name for k in KEEP_IN_HIGH_PRECISION) or p.ndim == 1:
+            elif any(k in name for k in KEEP_IN_HIGH_PRECISION):
+                p.data = p.data.to(torch.float32)
+            elif p.ndim == 1:
                 p.data = p.data.to(dtype)
             else:
                 p.data = p.data.to(transformer_dtype)
@@ -968,6 +970,8 @@ class InitialLayer(nn.Module):
                 x = x.detach().requires_grad_(True)
                 cond = cond.detach().requires_grad_(True)
             x_tok, gh, gw = _patchify_4d(x, self.patch_size)
+            if x.device.type != 'cuda' and x_tok.dtype != self.patch_in.weight.dtype:
+                x_tok = x_tok.to(self.patch_in.weight.dtype)
             h = self.patch_in(x_tok)
             t_emb = self.time_embed(t)
             hw = torch.tensor([gh, gw], device=x.device, dtype=torch.int64)
@@ -1092,8 +1096,10 @@ class FinalLayer(nn.Module):
         with ctx:
             hf = h.float()
             tf = t_emb.float()
-            shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
+            fa_b = self.final_ada.bias.float() if self.final_ada.bias is not None else None
+            shift_f, scale_f = F.linear(F.silu(tf), self.final_ada.weight.float(), fa_b).chunk(2, dim=-1)
             hf = self.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
-            v_tok = self.patch_out(hf)
+            po_b = self.patch_out.bias.float() if self.patch_out.bias is not None else None
+            v_tok = F.linear(hf, self.patch_out.weight.float(), po_b)
             v_4d = _unpatchify_4d(v_tok, gh, gw, channels=self.channels, patch_size=self.patch_size)
         return v_4d

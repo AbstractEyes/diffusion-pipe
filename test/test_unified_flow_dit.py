@@ -651,6 +651,36 @@ def test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity():
     )
 
 
+def test_bfloat16_trunk_with_fp32_readout_and_mask_experts():
+    """Verify model.dtype=bfloat16 keeps patch/time/final readout in float32 (no Float vs BFloat16 crash in FinalLayer)."""
+    cfg = _tiny_config(with_bridge=False, with_mask_expert=False)
+    cfg['model']['dtype'] = torch.bfloat16
+    cfg['model']['autocast_dtype'] = torch.bfloat16
+    cfg['model']['mask_expert_dtype'] = 'float32'
+    cfg['model']['mask_experts'] = [
+        {'name': 'face', 'mask_domain': 'face', 'layer_indices': [3], 'halo_min_tokens': 0}
+    ]
+    pipe = UnifiedFlowDiTPipeline(cfg)
+    pipe.load_diffusion_model()
+    assert pipe.transformer.final_ada.weight.dtype == torch.float32
+    assert pipe.transformer.patch_out.weight.dtype == torch.float32
+    assert pipe.transformer.patch_in.weight.dtype == torch.float32
+    assert pipe.transformer.mask_experts['face']['3'].out_proj.weight.dtype == torch.float32
+    assert pipe.transformer.blocks[0].qkv.weight.dtype == torch.bfloat16
+
+    # Verify FinalLayer executes cleanly even if its weights are manually cast to bfloat16
+    layers = pipe.to_layers()
+    final_layer = layers[-1]
+    final_layer.final_ada.to(torch.bfloat16)
+    final_layer.patch_out.to(torch.bfloat16)
+    h_bf16 = torch.randn(2, 16, 64, dtype=torch.bfloat16)
+    t_bf16 = torch.randn(2, 64, dtype=torch.bfloat16)
+    hw = torch.tensor([4, 4], dtype=torch.int64)
+    out = final_layer((h_bf16, t_bf16, None, None, hw, None))
+    assert out.dtype == torch.float32 and out.shape == (2, 4, 8, 8)
+    print('test_bfloat16_trunk_with_fp32_readout_and_mask_experts OK')
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
@@ -659,6 +689,7 @@ ALL = [
     test_preview_sampling_and_dummy_offloader_safe,
     test_parity_rng_invariant_across_world_size_ga_and_mbs,
     test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity,
+    test_bfloat16_trunk_with_fp32_readout_and_mask_experts,
 ]
 
 if __name__ == '__main__':
