@@ -880,15 +880,28 @@ class UnifiedFlowDiTPipeline(BasePipeline):
     def get_param_groups(self, parameters):
         """Split parameters into clean `muon_adam_readout` & scoped zero-decay groups.
 
-        Component LR overrides in `[model]` (set `0` to freeze cleanly):
-          `trunk_lr`, `cond_bridge_lr`, `mask_expert_lr`, `scene_lr`, `muon_lr`.
+        Component Adam/base LR overrides in `[model]` (set `0` to freeze cleanly):
+          `trunk_lr`, `cond_bridge_lr`, `mask_expert_lr`, `scene_lr`, `imprint3d_lr`.
+        Component Muon LRs scale proportionally with `muon_lr / optimizer.lr` by default
+        (so e.g. `trunk_lr = 0.25 * lr` also gives `trunk` 0.25x Muon LR while `imprint3d`
+        runs at 1.0x Muon LR!), and may be overridden explicitly via `trunk_muon_lr`,
+        `cond_bridge_muon_lr`, `mask_expert_muon_lr`, `scene_muon_lr`, `imprint3d_muon_lr`.
         """
         base_lr = float(self.config['optimizer']['lr'])
         muon_lr = self.model_config.get('muon_lr') or self.config['optimizer'].get('muon_lr')
+        muon_ratio = (float(muon_lr) / max(base_lr, 1e-12)) if muon_lr is not None else 1.0
         trunk_lr = self.model_config.get('trunk_lr', None)
         cb_lr = self.model_config.get('cond_bridge_lr', None)
         me_lr = self.model_config.get('mask_expert_lr', None)
         sc_lr = self.model_config.get('scene_lr', None)
+        i3d_lr = self.model_config.get('imprint3d_lr', None)
+        comp_muon_overrides = {
+            'trunk': self.model_config.get('trunk_muon_lr', None),
+            'cond_bridge': self.model_config.get('cond_bridge_muon_lr', None),
+            'mask_experts': self.model_config.get('mask_expert_muon_lr', None),
+            'scene': self.model_config.get('scene_muon_lr', None),
+            'imprint3d': self.model_config.get('imprint3d_muon_lr', None),
+        }
         default_wd = float(self.config['optimizer'].get('weight_decay', 0.0))
 
         buckets: Dict[Tuple[float, float, bool], List[nn.Parameter]] = {}
@@ -904,42 +917,56 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                 p.requires_grad_(False)
                 continue
 
-            # Resolve component LR (0 -> freeze!)
+            # Resolve component tag & base LR (0 -> freeze!)
             if low.startswith('cond_bridge.'):
+                comp_tag = 'cond_bridge'
                 comp_lr = base_lr if cb_lr is None else float(cb_lr)
             elif low.startswith('mask_experts.'):
+                comp_tag = 'mask_experts'
                 comp_lr = base_lr if me_lr is None else float(me_lr)
             elif low.startswith(('scene_encoder.', 'scene_conditioners.')):
+                comp_tag = 'scene'
                 comp_lr = 0.0 if sc_lr is None else float(sc_lr)
+            elif low.startswith(('imprint3d_encoder.', 'imprint3d_injectors.', 'imprint3d_subpredictor.')):
+                comp_tag = 'imprint3d'
+                comp_lr = base_lr if i3d_lr is None else float(i3d_lr)
             else:
+                comp_tag = 'trunk'
                 comp_lr = base_lr if trunk_lr is None else float(trunk_lr)
 
             if comp_lr == 0.0:
                 p.requires_grad_(False)
                 continue
 
-            # Readout / write-back matrices MUST stay on Adam (F12 law)
+            # Readout / write-back matrices & modulation heads MUST stay on Adam (prevents clip-blind Muon inflation)
             is_lora_a = low.endswith('.lora_a.weight') or low.endswith('.lora_a.default.weight') or low.endswith('.lora_a')
             is_lora_b = low.endswith('.lora_b.weight') or low.endswith('.lora_b.default.weight') or low.endswith('.lora_b')
             is_readout = (
                 is_lora_b
                 or low.endswith('.out_proj.weight')
+                or low.endswith('.head.weight')
                 or low.startswith('patch_out.')
                 or low.startswith('final_ada.')
                 or '.time_mod.' in low
+                or '.time_looseness_mod.' in low
+                or '.looseness_mod.' in low
             )
             is_no_decay = (
                 p.ndim < 2
                 or is_lora_a
                 or is_lora_b
-                or low.startswith('mask_experts.')
+                or comp_tag in ('mask_experts', 'imprint3d', 'scene')
                 or any(k in low for k in NO_DECAY_KEYWORDS)
             )
             use_muon = (p.ndim == 2) and (not is_readout) and (
                 is_lora_a or not any(k in low for k in NO_DECAY_KEYWORDS)
             )
             wd = 0.0 if is_no_decay else default_wd
-            eff_lr = float(muon_lr) if (use_muon and muon_lr is not None) else comp_lr
+            if use_muon:
+                ov = comp_muon_overrides.get(comp_tag)
+                eff_lr = float(ov) if ov is not None else float(comp_lr * muon_ratio)
+            else:
+                eff_lr = comp_lr
             buckets.setdefault((eff_lr, wd, use_muon), []).append(p)
 
         groups = []

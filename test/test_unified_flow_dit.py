@@ -681,6 +681,39 @@ def test_bfloat16_trunk_with_fp32_readout_and_mask_experts():
     print('test_bfloat16_trunk_with_fp32_readout_and_mask_experts OK')
 
 
+def test_differential_muon_lrs_for_core_imprint3d():
+    """Verify differential Muon LR scaling (trunk_lr=0.25x, imprint3d_lr=1.0x) & readout Adam isolation."""
+    from geofractal.model.unified_flow_dit import CoreImprint3DConfig
+
+    cfg = _tiny_config(with_bridge=False, with_mask_expert=False)
+    cfg['optimizer'] = {'type': 'muon_adam_readout', 'lr': 2e-4, 'muon_lr': 6e-4, 'weight_decay': 0.0}
+    cfg['model']['trunk_lr'] = 5e-5
+    cfg['model']['imprint3d_lr'] = 2e-4
+    pipe = UnifiedFlowDiTPipeline(cfg)
+    pipe.load_diffusion_model()
+    pipe.transformer.attach_imprint3d(CoreImprint3DConfig(inner_dim=64, patch_size=2, encoder_layers=2))
+    # Stamp original_name identically to pipeline_model registration
+    for name, p in pipe.transformer.named_parameters():
+        p.original_name = name
+
+    groups = pipe.get_param_groups(list(pipe.transformer.parameters()))
+    seen = {(round(g['lr'], 8), bool(g['muon']), float(g['weight_decay'])) for g in groups}
+    # Expected 4 distinct buckets: trunk Adam (5e-5), trunk Muon (1.5e-4), imprint3d Adam (2e-4), imprint3d Muon (6e-4)
+    assert (5e-5, False, 0.0) in seen, f'Missing trunk Adam 5e-5 in {seen}'
+    assert (1.5e-4, True, 0.0) in seen, f'Missing trunk Muon 1.5e-4 in {seen}'
+    assert (2e-4, False, 0.0) in seen, f'Missing imprint3d Adam 2e-4 in {seen}'
+    assert (6e-4, True, 0.0) in seen, f'Missing imprint3d Muon 6e-4 in {seen}'
+    # Confirm zero out_proj / head / time_looseness_mod tensors entered Muon groups!
+    for g in groups:
+        if g['muon']:
+            for p in g['params']:
+                nm = getattr(p, 'original_name', '').lower()
+                assert not nm.endswith('.out_proj.weight'), f'Readout leaked into Muon: {nm}'
+                assert not nm.endswith('.head.weight'), f'Head leaked into Muon: {nm}'
+                assert 'time_looseness_mod' not in nm, f'Modulation leaked into Muon: {nm}'
+    print('test_differential_muon_lrs_for_core_imprint3d OK')
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
@@ -690,6 +723,7 @@ ALL = [
     test_parity_rng_invariant_across_world_size_ga_and_mbs,
     test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity,
     test_bfloat16_trunk_with_fp32_readout_and_mask_experts,
+    test_differential_muon_lrs_for_core_imprint3d,
 ]
 
 if __name__ == '__main__':
