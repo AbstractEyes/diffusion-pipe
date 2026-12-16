@@ -45,7 +45,7 @@ def need_to_checkpoint(config, epoch=None):
 
 
 class Saver:
-    def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model, previews=None):
+    def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model, previews=None, phema=None):
         self.args = args
         self.config = config
         self.is_adapter = is_adapter
@@ -56,6 +56,8 @@ class Saver:
         self.pipeline_model = pipeline_model
         # optional utils.previews.PreviewRenderer: renders the [samples] prompts after every save
         self.previews = previews
+        # optional utils.phema.PostHocEMA tracker
+        self.phema = phema
 
     def save_adapter(self, name):
         dp_id = self.model_engine.grid.get_data_parallel_rank()
@@ -67,15 +69,15 @@ class Saver:
         dist.barrier()
         if dp_id == 0:
             partial_state_dict = {}
-            for name, p in self.pipeline_model.named_parameters():
+            for pname, p in self.pipeline_model.named_parameters():
                 if p.requires_grad:
                     if not hasattr(p, 'original_name'):
-                        logger.warning(f'WARNING: parameter {name} requires_grad but does not have original_name. Not saving it.')
+                        logger.warning(f'WARNING: parameter {pname} requires_grad but does not have original_name. Not saving it.')
                         continue
                     # TODO: maybe this needs to change if we ever have non-lora adapters?
                     partial_state_dict[p.original_name.replace('.default', '').replace('.modules_to_save', '')] = p.detach()
-                    if 'save_dtype' in self.config:
-                        convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'])
+            if 'save_dtype' in self.config:
+                convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'])
             torch.save(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
         dist.barrier()
         if dp_id == 0 and stage_id == 0:
@@ -109,6 +111,24 @@ class Saver:
             shutil.copy(self.args.config, save_dir)
             shutil.rmtree(tmp_dir)
 
+    def _save_phema_shadows(self, name):
+        if self.phema is None or not is_main_process():
+            return
+        from safetensors.torch import save_file
+        save_dir = self.save_root / name
+        save_dtype = self.config.get('save_dtype', None)
+        for g in self.phema.gammas:
+            sd = self.phema.state_dict_for_gamma(g, dtype=save_dtype)
+            if not sd:
+                continue
+            cleaned = {k.replace('.default', '').replace('.modules_to_save', ''): v.contiguous() for k, v in sd.items()}
+            g_tag = str(int(g)) if float(g).is_integer() else str(g).replace('.', '_')
+            save_file(
+                cleaned,
+                str(save_dir / f'phema_g{g_tag}.safetensors'),
+                metadata={'format': 'pt', 'phema_gamma': str(g), 'phema_steps': str(self.phema.step_count)},
+            )
+
     def save_model(self, name):
         if is_main_process():
             print(f'Saving model to directory {name}')
@@ -116,17 +136,21 @@ class Saver:
             self.save_adapter(name)
         else:
             self.save_full_model(name)
+        self._save_phema_shadows(name)
         if self.previews is not None:
             self.previews.render(name, self.model_engine.global_steps)
 
     def save_checkpoint(self, step, examples):
+        client_state = {
+            'step': step,
+            'examples': examples,
+            'custom_loader': self.train_dataloader.state_dict(),
+        }
+        if self.phema is not None and is_main_process():
+            client_state['phema'] = self.phema.state_dict()
         self.model_engine.save_checkpoint(
             self.save_root,
-            client_state={
-                'step': step,
-                'examples': examples,
-                'custom_loader': self.train_dataloader.state_dict(),
-            },
+            client_state=client_state,
             save_latest=True,
             exclude_frozen_parameters=True
         )

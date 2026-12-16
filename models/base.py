@@ -283,7 +283,9 @@ class CommonPipeline:
             return {'latents': latents}
         return fn
 
-    def configure_adapter(self, target_model, adapter_config):
+    def get_target_modules(self, target_model, adapter_config=None):
+        if adapter_config and adapter_config.get('target_modules'):
+            return list(adapter_config['target_modules'])
         target_linear_modules = set()
         for name, module in target_model.named_modules():
             if module.__class__.__name__ not in self.adapter_target_modules:
@@ -291,7 +293,11 @@ class CommonPipeline:
             for full_submodule_name, submodule in module.named_modules(prefix=name):
                 if isinstance(submodule, nn.Linear):
                     target_linear_modules.add(full_submodule_name)
-        target_linear_modules = list(target_linear_modules)
+        return sorted(target_linear_modules)
+
+    def configure_adapter(self, target_model, adapter_config):
+        target_linear_modules = self.get_target_modules(target_model, adapter_config)
+        exclude_modules = adapter_config.get('exclude_modules', None)
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':
@@ -301,6 +307,7 @@ class CommonPipeline:
                 lora_dropout=adapter_config['dropout'],
                 bias='none',
                 target_modules=target_linear_modules,
+                exclude_modules=exclude_modules,
             )
         elif adapter_type == 'lokr':
             peft_config = peft.LoKrConfig(
@@ -309,6 +316,7 @@ class CommonPipeline:
                 alpha=adapter_config['alpha'],
                 rank_dropout=adapter_config['rank_dropout'],
                 target_modules=target_linear_modules,
+                exclude_modules=exclude_modules,
             )
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')

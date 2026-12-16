@@ -232,11 +232,14 @@ def plan_buckets_semantic(subjects, cfg: SubjectBucketConfig):
         return BucketPlan(mapping={}, raw_counts=counts)
 
     def trigram_embed(phrases, dim=1024):
+        import hashlib
         mat = np.zeros((len(phrases), dim), "float32")
         for r, p in enumerate(phrases):
             s = "^^" + re.sub(r"[^a-z0-9 ]+", "", str(p).lower()) + "$$"
             for i in range(len(s) - 2):
-                mat[r, hash(s[i:i + 3]) % dim] += 1.0
+                tri = s[i:i + 3].encode("utf-8")
+                h = int.from_bytes(hashlib.blake2b(tri, digest_size=4).digest(), "little")
+                mat[r, h % dim] += 1.0
         n = np.linalg.norm(mat, axis=1, keepdims=True); n[n == 0] = 1.0
         return mat / n
 

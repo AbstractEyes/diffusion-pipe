@@ -22,16 +22,20 @@ import json
 
 
 class BucketManifest:
-    def __init__(self, repeats_by_key=None, bucket_by_key=None, default_repeats=1):
+    def __init__(self, repeats_by_key=None, bucket_by_key=None, default_repeats=1, meta_by_key=None):
         self.repeats_by_key = repeats_by_key or {}
         self.bucket_by_key = bucket_by_key or {}
         self.default_repeats = max(1, int(default_repeats))
+        self.meta_by_key = meta_by_key or {}
 
     def repeats_for(self, key):
         return max(1, int(self.repeats_by_key.get(key, self.default_repeats)))
 
     def bucket_for(self, key):
         return self.bucket_by_key.get(key)
+
+    def meta_for(self, key):
+        return self.meta_by_key.get(key, {})
 
     def __len__(self):
         return len(self.repeats_by_key)
@@ -45,15 +49,18 @@ def _from_dict(data):
     if isinstance(data, dict) and 'rows' in data:
         default = data.get('default_repeats', 1)
         rows = data['rows']
-        repeats, buckets = {}, {}
+        repeats, buckets, metas = {}, {}, {}
         for key, v in rows.items():
             if isinstance(v, dict):
                 repeats[key] = v.get('num_repeats', v.get('repeats', 1))
                 if v.get('bucket') is not None:
                     buckets[key] = v['bucket']
+                extra = {ek: ev for ek, ev in v.items() if ek not in ('num_repeats', 'repeats', 'bucket')}
+                if extra:
+                    metas[key] = extra
             else:
                 repeats[key] = v
-        return BucketManifest(repeats, buckets, default)
+        return BucketManifest(repeats, buckets, default, meta_by_key=metas)
     if isinstance(data, dict):
         # flat {key: num_repeats}
         return BucketManifest({k: int(v) for k, v in data.items()})
@@ -63,9 +70,9 @@ def _from_dict(data):
 def load_bucket_manifest(path):
     '''Load a BucketManifest from a .json file or a .parquet file.
 
-    JSON: either {"default_repeats": N, "rows": {key: {"num_repeats": n, "bucket": b}}}
+    JSON: either {"default_repeats": N, "rows": {key: {"num_repeats": n, "bucket": b, ...}}}
           or a flat {key: num_repeats}.
-    Parquet: columns [key, num_repeats] (+ optional [bucket]).
+    Parquet: columns [key, num_repeats] (+ optional [bucket] + any extra scene metadata columns).
     '''
     path = str(path)
     if path.endswith('.parquet'):
@@ -82,6 +89,12 @@ def load_bucket_manifest(path):
             for k, b in zip(keys, tbl.column('bucket').to_pylist()):
                 if b is not None:
                     bucket_by_key[k] = b
-        return BucketManifest(repeats_by_key, bucket_by_key)
+        extra_cols = [c for c in cols if c not in (key_col, rep_col, 'bucket')]
+        meta_by_key = {}
+        if extra_cols:
+            col_lists = {c: tbl.column(c).to_pylist() for c in extra_cols}
+            for i, k in enumerate(keys):
+                meta_by_key[k] = {c: col_lists[c][i] for c in extra_cols}
+        return BucketManifest(repeats_by_key, bucket_by_key, meta_by_key=meta_by_key)
     with open(path) as f:
         return _from_dict(json.load(f))

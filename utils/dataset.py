@@ -264,13 +264,11 @@ class SizeBucketDataset:
 
     def _latents_identity_fingerprint(self):
         # The VAE latent depends only on the image (image_spec + size_bucket + mask +
-        # optional control), never on caption or repeats. We hash the CONTENT of the
-        # remaining columns (caption / num_repeats EXCLUDED) -- NOT the datasets
-        # transformation _fingerprint, which is derived from the parent and would still
-        # vary with caption. Exclude-list so a future latent-affecting column can't be
-        # silently forgotten. -> same key across caption sets (vlm/animetimm) and across
-        # bucket-manifest repeat edits, so the latents cache is encoded once and reused.
-        drop = {'caption', 'num_repeats'}
+        # optional control), never on caption, repeats, or scene_bucket labels. We hash the
+        # CONTENT of the remaining columns (caption / num_repeats / scene_bucket EXCLUDED)
+        # so the latents cache is encoded once and reused across caption sets and scene
+        # bucketing manifest edits.
+        drop = {'caption', 'num_repeats', 'scene_bucket'}
         cols = [c for c in self.metadata_dataset.column_names if c not in drop]
         return Hasher.hash(self.metadata_dataset.select_columns(cols).to_dict())
 
@@ -293,9 +291,8 @@ class SizeBucketDataset:
         )
         assert len(self.latent_dataset) == len(self.metadata_dataset), (len(self.latent_dataset), len(self.metadata_dataset))
 
-        # iteration_order is caption/repeats dependent and cheap to rebuild; key it on the
-        # FULL metadata fingerprint (covers caption + num_repeats column + order) so vlm and
-        # animetimm coexist and editing the bucket manifest rebuilds only this (latents stay).
+        # iteration_order is caption/repeats/scene_bucket dependent and cheap to rebuild; key it on
+        # the FULL metadata fingerprint so editing the manifest rebuilds only this (latents stay).
         io_key = self.metadata_dataset._fingerprint
         iteration_order_cache_dir = self.cache_dir / f'iteration_order_{io_key}'
 
@@ -320,10 +317,15 @@ class SizeBucketDataset:
                 }
 
             # Per-row repeats (from a bucket manifest) are applied HERE by emitting each
-            # entry num_repeats times, instead of replicating captions in the metadata
-            # (which would have re-fingerprinted the latents cache). A missing column -> 1x.
+            # entry num_repeats times across spread passes, instead of replicating captions
+            # in the metadata (which would have re-fingerprinted the latents cache).
             has_repeats = 'num_repeats' in self.metadata_dataset.column_names
-            sel = ['image_spec', 'caption'] + (['num_repeats'] if has_repeats else [])
+            has_scene_bucket = 'scene_bucket' in self.metadata_dataset.column_names
+            sel = (
+                ['image_spec', 'caption']
+                + (['num_repeats'] if has_repeats else [])
+                + (['scene_bucket'] if has_scene_bucket else [])
+            )
 
             equal_num_captions = True
             num_captions = None
@@ -335,45 +337,65 @@ class SizeBucketDataset:
                 num_captions = n
 
             if equal_num_captions:
-                # If all images have the same number of captions, set things up so we read (mostly) sequentially off disk. The metadata was already shuffled in the beginning.
-                iteration_order_by_caption_num = [[] for _ in range(num_captions)]
+                # Pass-spread repeat layout: pass r emits every entry with rep > r in the
+                # shuffled metadata order. Preserves sequential disk locality while preventing
+                # back-to-back duplicate copies of the same image in one micro-batch.
+                per_cap_items = [[] for _ in range(num_captions)]
+                max_rep = 1
                 seed = 0
                 for example in self.metadata_dataset.select_columns(sel):
                     image_spec = example['image_spec']
                     captions = example['caption']
                     rep = int(example['num_repeats']) if has_repeats else 1
+                    sb = str(example['scene_bucket']) if (has_scene_bucket and example['scene_bucket'] is not None) else 'default'
+                    if rep > max_rep:
+                        max_rep = rep
                     shuffle_with_seed(captions, seed)
                     seed += 1
                     latents_idx = image_spec_to_latents_idx[tuple(image_spec)]
                     for i, caption in enumerate(captions):
-                        entry = (image_spec, latents_idx, caption, i)
-                        iteration_order_by_caption_num[i].extend([entry] * rep)  # repeats reuse same caption_number -> same TE row
+                        entry = (image_spec, latents_idx, caption, i, sb)
+                        per_cap_items[i].append((entry, rep))  # repeats reuse same caption_number -> same TE row
                 iteration_order_list = []
-                for l in iteration_order_by_caption_num:
-                    iteration_order_list.extend(l)
+                for cap_items in per_cap_items:
+                    for pass_idx in range(max_rep):
+                        for entry, rep in cap_items:
+                            if rep > pass_idx:
+                                iteration_order_list.append(entry)
             else:
                 iteration_order_list = []
                 for example in self.metadata_dataset.select_columns(sel):
                     image_spec = example['image_spec']
                     captions = example['caption']
                     rep = int(example['num_repeats']) if has_repeats else 1
+                    sb = str(example['scene_bucket']) if (has_scene_bucket and example['scene_bucket'] is not None) else 'default'
                     latents_idx = image_spec_to_latents_idx[tuple(image_spec)]
                     for i, caption in enumerate(captions):
-                        entry = (image_spec, latents_idx, caption, i)
+                        entry = (image_spec, latents_idx, caption, i, sb)
                         iteration_order_list.extend([entry] * rep)
                 shuffle_with_seed(iteration_order_list, 42)
 
             iteration_order_dict = defaultdict(list)
-            for image_spec, latents_idx, caption, caption_number in iteration_order_list:
+            for image_spec, latents_idx, caption, caption_number, scene_bucket in iteration_order_list:
                 iteration_order_dict['image_spec'].append(image_spec)
                 iteration_order_dict['latents_idx'].append(latents_idx)
                 iteration_order_dict['caption'].append(caption)
                 iteration_order_dict['caption_number'].append(caption_number)
+                iteration_order_dict['scene_bucket'].append(scene_bucket)
             iteration_order = datasets.Dataset.from_dict(iteration_order_dict)
             iteration_order.save_to_disk(str(iteration_order_cache_dir))
             del iteration_order
 
         self.iteration_order = datasets.load_from_disk(str(iteration_order_cache_dir))
+        if 'scene_bucket' in self.iteration_order.column_names:
+            self._scene_buckets = list(self.iteration_order['scene_bucket'])
+        else:
+            self._scene_buckets = ['default'] * len(self.iteration_order)
+
+    def scene_bucket_at(self, idx):
+        if not hasattr(self, '_scene_buckets') or not self._scene_buckets:
+            return 'default'
+        return self._scene_buckets[idx % len(self._scene_buckets)]
 
     def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
         print(f'caching text embeddings: {self.size_bucket}')
@@ -414,35 +436,46 @@ class SizeBucketDataset:
         return int(len(self.iteration_order) * self.num_repeats)
 
 
+def _stable_str_seed(text, base_seed=0):
+    import hashlib
+    h = int.from_bytes(hashlib.blake2b(str(text).encode('utf-8'), digest_size=4).digest(), 'little')
+    return int(base_seed) + h
+
+
 # Logical concatenation of multiple SizeBucketDataset, for the same size bucket. It returns items
-# as batches.
+# as batches. Supports scene_batch_mode in {'legacy', 'mixed', 'homogeneous', 'stratified'}.
 class ConcatenatedBatchedDataset:
     def __init__(self, datasets):
         self.datasets = datasets
         self.post_init_called = False
+        self.scene_batch_mode = 'legacy'
+        self.base_seed = 0
 
-    def post_init(self, global_batch_size: dict, global_batch_size_image: dict, data_parallel_rank: int, data_parallel_world_size: int):
+    def post_init(
+        self,
+        global_batch_size: dict,
+        global_batch_size_image: dict,
+        data_parallel_rank: int,
+        data_parallel_world_size: int,
+        scene_batch_mode: str = 'legacy',
+        base_seed: int = 0,
+    ):
         self.data_parallel_rank = data_parallel_rank
         self.data_parallel_world_size = data_parallel_world_size
-        iteration_order = []
+        self.scene_batch_mode = str(scene_batch_mode or 'legacy').lower()
+        if self.scene_batch_mode not in ('legacy', 'mixed', 'homogeneous', 'stratified'):
+            raise ValueError(f"Unknown scene_batch_mode={self.scene_batch_mode!r}")
+        self.base_seed = int(base_seed)
+
         size_bucket = self.datasets[0].size_bucket
-        for i, ds in enumerate(self.datasets):
+        for ds in self.datasets:
             assert ds.size_bucket == size_bucket
-            iteration_order.extend([i]*len(ds))
-        shuffle_with_seed(iteration_order, 0)
-        cumulative_sums = [0] * len(self.datasets)
-        for k, dataset_idx in enumerate(iteration_order):
-            iteration_order[k] = (dataset_idx, cumulative_sums[dataset_idx])
-            cumulative_sums[dataset_idx] += 1
-        self.iteration_order = np.array(iteration_order)
 
         # size_bucket could be [ar, w, h, frame] or [w, h, frames]
         global_batch_size_dict = global_batch_size_image if size_bucket[-1] == 1 else global_batch_size
         if None in global_batch_size_dict:
-            # single value
             self.global_batch_size = global_batch_size_dict[None]
         else:
-            # per image size batch size
             bucket_size = math.sqrt(size_bucket[-2] * size_bucket[-3])
             min_diff = float('inf')
             for size, bs in global_batch_size_dict.items():
@@ -452,9 +485,86 @@ class ConcatenatedBatchedDataset:
                     self.global_batch_size = bs
 
         assert self.global_batch_size % self.data_parallel_world_size == 0
-        self._make_divisible_by(self.global_batch_size)
         self.batch_size = self.global_batch_size // self.data_parallel_world_size
+        self.build_epoch_order(epoch=0)
         self.post_init_called = True
+
+    def build_epoch_order(self, epoch: int = 0):
+        """Construct the flat (dataset_idx, item_idx) order for one epoch according to scene_batch_mode."""
+        gbs = self.global_batch_size
+        mode = self.scene_batch_mode
+        epoch_seed = self.base_seed + int(epoch)
+
+        if mode == 'legacy':
+            iteration_order = []
+            for i, ds in enumerate(self.datasets):
+                iteration_order.extend([i] * len(ds))
+            shuffle_with_seed(iteration_order, 0)
+            cumulative_sums = [0] * len(self.datasets)
+            for k, dataset_idx in enumerate(iteration_order):
+                iteration_order[k] = (dataset_idx, cumulative_sums[dataset_idx])
+                cumulative_sums[dataset_idx] += 1
+            self.iteration_order = np.array(iteration_order)
+            self._make_divisible_by(gbs)
+            return
+
+        # Collect all (dataset_idx, item_idx) items and their scene_bucket label
+        all_items = []
+        by_scene = defaultdict(list)
+        for i, ds in enumerate(self.datasets):
+            n = len(ds)
+            has_sb_fn = hasattr(ds, 'scene_bucket_at')
+            for j in range(n):
+                pair = (i, j)
+                all_items.append(pair)
+                if mode in ('homogeneous', 'stratified'):
+                    sb = ds.scene_bucket_at(j) if has_sb_fn else f'dir_{i}'
+                    by_scene[sb].append(pair)
+
+        if mode == 'mixed':
+            shuffle_with_seed(all_items, epoch_seed)
+            self.iteration_order = np.array(all_items)
+            self._make_divisible_by(gbs)
+            return
+
+        if mode == 'homogeneous':
+            # Form complete gbs-sized batches within each scene_bucket; pool remainders so zero data is lost.
+            batches = []
+            residuals = []
+            for sb in sorted(by_scene.keys()):
+                items = list(by_scene[sb])
+                shuffle_with_seed(items, _stable_str_seed(sb, epoch_seed))
+                n_full = len(items) // gbs
+                for b in range(n_full):
+                    batches.append(items[b * gbs : (b + 1) * gbs])
+                rem = items[n_full * gbs :]
+                if rem:
+                    residuals.extend(rem)
+            if residuals:
+                shuffle_with_seed(residuals, epoch_seed + 7919)
+                n_rem_full = len(residuals) // gbs
+                for b in range(n_rem_full):
+                    batches.append(residuals[b * gbs : (b + 1) * gbs])
+            shuffle_with_seed(batches, epoch_seed + 104729)
+            flat = [pair for batch in batches for pair in batch]
+            self.iteration_order = np.array(flat) if flat else np.empty((0, 2), dtype=np.int64)
+            self._make_divisible_by(gbs)
+            return
+
+        # mode == 'stratified': proportional stride scheduling across all scene buckets
+        # Each bucket b of size n_b places item k at normalized rank (k + 0.5) / n_b,
+        # ensuring every gbs step contains an exact proportional mix across scene buckets.
+        scheduled = []
+        for sb in sorted(by_scene.keys()):
+            items = list(by_scene[sb])
+            shuffle_with_seed(items, _stable_str_seed(sb, epoch_seed))
+            n_b = len(items)
+            for k, pair in enumerate(items):
+                scheduled.append(((k + 0.5) / n_b, sb, pair))
+        scheduled.sort(key=lambda t: (t[0], t[1]))
+        flat = [t[2] for t in scheduled]
+        self.iteration_order = np.array(flat) if flat else np.empty((0, 2), dtype=np.int64)
+        self._make_divisible_by(gbs)
 
     def __len__(self):
         assert self.post_init_called
@@ -996,6 +1106,7 @@ class DirectoryDataset:
         )
         for size_bucket_ds in self.get_size_bucket_datasets():
             size_bucket_ds.uncond_text_embeddings.append(uncond_text_embeddings_ds)
+        self.uncond_dict = uncond_text_embeddings_ds[0]
 
 
 def _sanitize_name(s):
@@ -1012,7 +1123,20 @@ def _default_parquet_cache_root(directory_config):
             directory_config.get('split', 'train'),
         )
     else:
-        name = 'local_parquet'
+        # Hash source parquet specification so two local parquet [[directory]] blocks
+        # (e.g. train + eval) never clobber a shared 'local_parquet' cache directory.
+        import hashlib
+        spec = (
+            directory_config.get('parquet_files')
+            or directory_config.get('data_files')
+            or directory_config.get('parquet_path')
+            or ''
+        )
+        if spec:
+            tag = hashlib.blake2b(str(spec).encode('utf-8'), digest_size=6).hexdigest()
+            name = f'local_parquet_{tag}'
+        else:
+            name = 'local_parquet'
     base = os.environ.get(
         'DIFFUSION_PIPE_PARQUET_CACHE',
         os.path.join(os.path.expanduser('~'), '.cache', 'diffusion-pipe', 'parquet'),
@@ -1029,8 +1153,8 @@ class ParquetDirectoryDataset(DirectoryDataset):
     def __init__(self, directory_config, dataset_config, model_name, framerate=None, round_to_multiple=32, skip_dataset_validation=False):
         from utils.parquet_source import resolve_parquet_source
         self.source = resolve_parquet_source(directory_config, num_proc=NUM_PROC)
-        # Optional generic bucket/repeat manifest (e.g. produced by a subject-bucketing
-        # pass). Not part of the upstream PR; no effect unless 'bucket_manifest' is set.
+        # Optional generic bucket/repeat manifest (e.g. produced by a subject- or
+        # scene-bucketing pass). No effect unless 'bucket_manifest' is set.
         self.bucket_manifest = None
         if directory_config.get('bucket_manifest'):
             from utils.bucket_manifest import load_bucket_manifest
@@ -1053,8 +1177,18 @@ class ParquetDirectoryDataset(DirectoryDataset):
 
     def _get_ungrouped_metadata(self, regenerate_cache=False, trust_cache=False):
         from utils.parquet_source import iter_parquet_rows
-        d = {'image_spec': [], 'mask_file': [], 'caption': [], 'num_repeats': [], 'ar_bucket': [], 'size_bucket': [], 'is_video': []}
+        d = {
+            'image_spec': [],
+            'mask_file': [],
+            'caption': [],
+            'num_repeats': [],
+            'scene_bucket': [],
+            'ar_bucket': [],
+            'size_bucket': [],
+            'is_video': [],
+        }
         n_total = n_skipped_caption = n_skipped_bucket = 0
+        default_bucket = str(self.directory_config.get('scene_bucket', self.path.name))
         for row in iter_parquet_rows(self.source):
             n_total += 1
             captions = row['captions']
@@ -1065,10 +1199,12 @@ class ParquetDirectoryDataset(DirectoryDataset):
                     n_skipped_caption += 1
                     continue
                 captions = ['']
-            # Per-row repeats from an optional bucket manifest are carried as a column and
-            # applied at iteration-order build time (NOT by replicating captions), so they
-            # don't change the latents-cache identity fingerprint. Default 1x.
-            repeats = int(self.bucket_manifest.repeats_for(row.get('key'))) if self.bucket_manifest is not None else 1
+            # Per-row repeats & scene_bucket from an optional bucket manifest are excluded
+            # from the latents-cache identity fingerprint so editing the manifest NEVER
+            # re-encodes VAE latents.
+            key = row.get('key')
+            repeats = int(self.bucket_manifest.repeats_for(key)) if self.bucket_manifest is not None else 1
+            sb = (self.bucket_manifest.bucket_for(key) if self.bucket_manifest is not None else None) or default_bucket
             w, h = row['width'], row['height']
             if w is None or h is None or w <= 0 or h <= 0:
                 n_skipped_bucket += 1
@@ -1092,6 +1228,7 @@ class ParquetDirectoryDataset(DirectoryDataset):
             d['mask_file'].append(None)
             d['caption'].append(captions)
             d['num_repeats'].append(repeats)
+            d['scene_bucket'].append(str(sb))
             d['ar_bucket'].append(ar_bucket)
             d['size_bucket'].append(size_bucket)
             d['is_video'].append(False)
@@ -1128,6 +1265,9 @@ class Dataset:
         #     self.model_name = 'cosmos_predict2'
         self.post_init_called = False
         self.eval_quantile = None
+        self.scene_batch_mode = str(dataset_config.get('scene_batch_mode', 'legacy')).lower()
+        self.reshuffle_each_epoch = bool(dataset_config.get('reshuffle_each_epoch', False))
+        self.base_seed = int(dataset_config.get('scene_batch_seed', 0))
         if not skip_dataset_validation:
             self.model.model_specific_dataset_config_validation(self.dataset_config)
 
@@ -1152,6 +1292,29 @@ class Dataset:
             )
             self.directory_datasets.append(directory_dataset)
 
+    def _rebuild_global_order(self, epoch: int = 0):
+        iteration_order = []
+        for i, bucket in enumerate(self.buckets):
+            iteration_order.extend([i] * len(bucket))
+        order_seed = 0 if self.scene_batch_mode == 'legacy' else (self.base_seed + int(epoch))
+        shuffle_with_seed(iteration_order, order_seed)
+        cumulative_sums = [0] * len(self.buckets)
+        for k, dataset_idx in enumerate(iteration_order):
+            iteration_order[k] = (dataset_idx, cumulative_sums[dataset_idx])
+            cumulative_sums[dataset_idx] += 1
+        self.iteration_order = iteration_order
+        if subsample_ratio := self.dataset_config.get('subsample_ratio', None):
+            new_len = int(len(self.iteration_order) * subsample_ratio)
+            self.iteration_order = self.iteration_order[:new_len]
+
+    def set_epoch(self, epoch: int):
+        """Re-shuffle scene/size batch pairings deterministically for `epoch` across all DP ranks."""
+        if not self.post_init_called:
+            return
+        for bucket in self.buckets:
+            bucket.build_epoch_order(epoch=epoch)
+        self._rebuild_global_order(epoch=epoch)
+
     def post_init(self, data_parallel_rank, data_parallel_world_size, per_device_batch_size: dict, gradient_accumulation_steps, per_device_batch_size_image: dict):
         self.data_parallel_rank = data_parallel_rank
         self.data_parallel_world_size = data_parallel_world_size
@@ -1168,25 +1331,20 @@ class Dataset:
             self.buckets.append(ConcatenatedBatchedDataset(datasets))
 
         for bucket in self.buckets:
-            bucket.post_init(global_batch_size, global_batch_size_image, data_parallel_rank, data_parallel_world_size)
+            bucket.post_init(
+                global_batch_size,
+                global_batch_size_image,
+                data_parallel_rank,
+                data_parallel_world_size,
+                scene_batch_mode=self.scene_batch_mode,
+                base_seed=self.base_seed,
+            )
 
-        iteration_order = []
-        for i, bucket in enumerate(self.buckets):
-            iteration_order.extend([i]*(len(bucket)))
-        shuffle_with_seed(iteration_order, 0)
-        cumulative_sums = [0] * len(self.buckets)
-        for k, dataset_idx in enumerate(iteration_order):
-            iteration_order[k] = (dataset_idx, cumulative_sums[dataset_idx])
-            cumulative_sums[dataset_idx] += 1
-        self.iteration_order = iteration_order
+        self._rebuild_global_order(epoch=0)
         if DEBUG:
             print(f'Dataset iteration_order: {self.iteration_order}')
 
         self.post_init_called = True
-
-        if subsample_ratio := self.dataset_config.get('subsample_ratio', None):
-            new_len = int(len(self) * subsample_ratio)
-            self.iteration_order = self.iteration_order[:new_len]
 
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
@@ -1246,6 +1404,8 @@ class Dataset:
     def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
         for ds in self.directory_datasets:
             ds.cache_text_embeddings(map_fn, i, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size)
+        if self.directory_datasets and hasattr(self.directory_datasets[0], 'uncond_dict'):
+            self.model.uncond_dict = self.directory_datasets[0].uncond_dict
 
 
 def _cache_fn(datasets, queue, preprocess_media_file_fn, num_text_encoders, regenerate_cache, trust_cache, caching_batch_size):
@@ -1558,13 +1718,16 @@ class PipelineDataLoader:
         try:
             self.next_micro_batch = next(self.data)
         except StopIteration:
+            self.epoch += 1
+            if getattr(self.dataset, 'reshuffle_each_epoch', False) and hasattr(self.dataset, 'set_epoch'):
+                self.dataset.set_epoch(self.epoch)
+                self.recreate_dataloader = True
             if self.recreate_dataloader:
                 self._create_dataloader()
                 self.recreate_dataloader = False
             self.data = self._pull_batches_from_dataloader()
             self.num_batches_pulled = 0
             self.next_micro_batch = None
-            self.epoch += 1
         return ret
 
     def _create_dataloader(self, skip_first_n_batches=None):

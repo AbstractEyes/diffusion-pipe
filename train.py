@@ -111,16 +111,16 @@ def set_config_defaults(config):
         model_config['transformer_dtype'] = DTYPE_MAP[transformer_dtype]
     if diffusion_model_dtype := model_config.get('diffusion_model_dtype', None):
         model_config['diffusion_model_dtype'] = DTYPE_MAP[diffusion_model_dtype]
+    if autocast_dtype := model_config.get('autocast_dtype', None):
+        model_config['autocast_dtype'] = DTYPE_MAP[autocast_dtype]
+    else:
+        model_config['autocast_dtype'] = model_config['dtype']
     model_config.setdefault('guidance', 1.0)
 
     if 'adapter' in config:
         adapter_config = config['adapter']
         adapter_type = adapter_config['type']
-        if 'alpha' in adapter_config:
-            raise NotImplementedError(
-                'This script forces alpha=rank to make the saved adapter format simpler and more predictable with downstream inference programs. Please remove alpha from the config.'
-            )
-        adapter_config['alpha'] = adapter_config['rank']
+        adapter_config.setdefault('alpha', adapter_config['rank'])
         adapter_config.setdefault('dtype', model_dtype_str)
         adapter_config['dtype'] = DTYPE_MAP[adapter_config['dtype']]
 
@@ -174,14 +174,25 @@ def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
     return iter(items)
 
 
+def _reduce_dp_scalar(value: float, model_engine) -> float:
+    """Average a scalar loss across all data-parallel ranks so rank 0 logs global loss."""
+    dp_size = model_engine.grid.get_data_parallel_world_size()
+    if dp_size <= 1:
+        return float(value)
+    t = torch.tensor([float(value)], device=model_engine.device, dtype=torch.float64)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM, group=model_engine.grid.get_data_parallel_group())
+    return float(t.item() / dp_size)
+
+
 def evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=None):
     eval_dataloader.set_eval_quantile(quantile)
-    total_loss = 0
+    total_loss = 0.0
     count = 0
     while True:
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(eval_dataloader, model_engine, num_micro_batches=eval_gradient_accumulation_steps)
         loss = model_engine.eval_batch(iterator, num_micro_batches=eval_gradient_accumulation_steps).item()
+        loss = _reduce_dp_scalar(loss, model_engine)
         eval_dataloader.sync_epoch()
         if pbar:
             pbar.update(1)
@@ -233,25 +244,32 @@ def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradie
         return
     empty_cuda_cache()
     model.prepare_block_swap_inference(disable_block_swap=disable_block_swap)
-    with torch.no_grad(), isolate_rng():
-        seed = get_rank()
-        random.seed(seed)
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps)
+    was_training = model_engine.module.training
+    model_engine.module.eval()
+    try:
+        with torch.no_grad(), isolate_rng():
+            seed = get_rank()
+            random.seed(seed)
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps)
+    finally:
+        if was_training:
+            model_engine.module.train()
     empty_cuda_cache()
     model.prepare_block_swap_training()
 
 
 def distributed_init(args):
-    """Initialize distributed training environment."""
+    """Initialize distributed training environment (supports both deepspeed and torchrun)."""
     world_size = int(os.getenv('WORLD_SIZE', '1'))
     rank = int(os.getenv('RANK', '0'))
-    local_rank = args.local_rank
+    local_rank = args.local_rank if args.local_rank != -1 else int(os.getenv('LOCAL_RANK', '0'))
 
-    # Set environment variables for distributed training
+    # Preserve launcher-provided MASTER_PORT unless --master_port was explicitly passed
     os.environ['MASTER_ADDR'] = os.getenv('MASTER_ADDR', 'localhost')
-    os.environ['MASTER_PORT'] = str(args.master_port)
+    if 'MASTER_PORT' not in os.environ or '--master_port' in sys.argv:
+        os.environ['MASTER_PORT'] = str(args.master_port)
 
     return world_size, rank, local_rank
 
@@ -287,7 +305,7 @@ if __name__ == '__main__':
     set_config_defaults(config)
     # Optional [samples] table: preview images rendered at every save (utils/previews.py). Validated up front.
     sample_settings = utils.previews.parse_samples_config(config)
-    common.AUTOCAST_DTYPE = config['model']['dtype']
+    common.AUTOCAST_DTYPE = config['model']['autocast_dtype']
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
     if map_num_proc := config.get('map_num_proc', None):
         dataset_util.NUM_PROC = map_num_proc
@@ -394,6 +412,9 @@ if __name__ == '__main__':
     elif model_type == 'sana':
         from models import sana
         model = sana.SanaPipeline(config)
+    elif model_type == 'unified_flow_dit':
+        from models import unified_flow_dit
+        model = unified_flow_dit.UnifiedFlowDiTPipeline(config)
     else:
         raise NotImplementedError(f'Model type {model_type} is not implemented')
 
@@ -768,6 +789,9 @@ if __name__ == '__main__':
         elif optim_type_lower == 'genericoptim':
             from optimizers import generic_optim
             klass = generic_optim.GenericOptim
+        elif optim_type_lower == 'muon_adam_readout':
+            from utils.phema import DualMuonAdamOptimizer
+            klass = DualMuonAdamOptimizer
         else:
             import pytorch_optimizer
             klass = getattr(pytorch_optimizer, optim_type)
@@ -850,18 +874,27 @@ if __name__ == '__main__':
                     pg_2d['subset_size'] = 'heuristics'
                 for key in ('rank', 'proj_type', 'update_proj_gap'):
                     if key in kwargs:
-                        pg_2d[key] = kwargs.pop(key)
-                new_param_groups.append(pg_2d)
+                        pg_2d[key] = kwargs.get(key)
+                if len(params_2d) > 0:
+                    new_param_groups.append(pg_2d)
                 pg_other = pg
                 pg_other['params'] = params_other
-                new_param_groups.append(pg_other)
+                if len(params_other) > 0:
+                    new_param_groups.append(pg_other)
+            for key in ('rank', 'proj_type', 'update_proj_gap'):
+                kwargs.pop(key, None)
             param_groups = new_param_groups
         else:
             param_groups = model.get_param_groups(model_parameters)
 
         # split weight decay and no weight decay params
+        supports_muon_flag = optim_type_lower in ('genericoptim', 'muon_adam_readout')
         new_param_groups = []
         for pg in param_groups:
+            if not supports_muon_flag:
+                pg.pop('muon', None)
+                pg.pop('adamuon', None)
+                pg.pop('normuon', None)
             params_no_wd = []
             params_wd = []
             params = pg.pop('params')
@@ -874,11 +907,12 @@ if __name__ == '__main__':
             pg['params'] = params_wd
             pg_no_wd['params'] = params_no_wd
             pg_no_wd['weight_decay'] = 0
-            if optim_type_lower == 'genericoptim':
+            if supports_muon_flag:
                 # If we aren't using weight decay, don't use Muon either (handles LLM adapter embed properly)
                 pg_no_wd['muon'] = False
-                pg_no_wd['adamuon'] = False
-                pg_no_wd['normuon'] = False
+                if optim_type_lower == 'genericoptim':
+                    pg_no_wd['adamuon'] = False
+                    pg_no_wd['normuon'] = False
             if len(params_wd) > 0:
                 new_param_groups.append(pg)
             if len(params_no_wd) > 0:
@@ -911,21 +945,28 @@ if __name__ == '__main__':
             eval_image_micro_batch_size_per_gpu,
         )
 
-    # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
-    # Unsure if really needed.
-    communication_data_type = config['lora']['dtype'] if 'lora' in config else config['model']['dtype']
+    # Ensure DP gradient all-reduce preserves fp32 precision whenever adapters or fp32 masters are active.
+    if 'adapter' in config:
+        communication_data_type = config['adapter']['dtype']
+    elif config.get('bf16_master_weights', False):
+        communication_data_type = torch.float32
+    else:
+        communication_data_type = config['model']['dtype']
     model_engine.communication_data_type = communication_data_type
 
     train_dataloader = dataset_util.PipelineDataLoader(train_data, model_engine, model_engine.gradient_accumulation_steps(), model)
     steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
 
     scheduler_type = config.get('lr_scheduler', 'constant')
+    total_sched_steps = max(1, config['epochs'] * steps_per_epoch)
+    if 'max_steps' in config and config['max_steps'] is not None:
+        total_sched_steps = max(1, min(total_sched_steps, int(config['max_steps'])))
     if scheduler_type == 'constant':
         lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
     elif scheduler_type == 'linear':
-        lr_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1.0, end_factor=0.0, total_iters=config['epochs'] * steps_per_epoch)
+        lr_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1.0, end_factor=0.0, total_iters=total_sched_steps)
     elif scheduler_type == 'cosine':
-        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config['epochs'] * steps_per_epoch, eta_min=1e-6)
+        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_sched_steps, eta_min=1e-6)
     else:
         raise NotImplementedError(f'Unknown lr_scheduler: {scheduler_type}')
     if config['warmup_steps'] > 0:
@@ -933,6 +974,17 @@ if __name__ == '__main__':
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1/warmup_steps, total_iters=warmup_steps)
         lr_scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup_scheduler, lr_scheduler], milestones=[warmup_steps])
     model_engine.lr_scheduler = lr_scheduler
+
+    # Optional Post-Hoc Power-Function EMA (pHEMA) tracker on rank 0
+    phema = None
+    if config.get('phema_gammas') and is_main_process():
+        from utils.phema import PostHocEMA
+        named_trainable = [
+            (getattr(p, 'original_name', n), p)
+            for n, p in pipeline_model.named_parameters()
+            if p.requires_grad
+        ]
+        phema = PostHocEMA(named_trainable, gammas=config['phema_gammas'])
 
     step = 1
     examples = global_batch_size
@@ -954,6 +1006,8 @@ if __name__ == '__main__':
             train_dataloader.epoch = client_state['custom_loader']['epoch']
         else:
             train_dataloader.load_state_dict(client_state['custom_loader'])
+        if phema is not None and 'phema' in client_state:
+            phema.load_state_dict(client_state['phema'])
         step = client_state['step'] + 1
         if 'examples' in client_state:
             examples = client_state['examples'] + global_batch_size
@@ -984,7 +1038,7 @@ if __name__ == '__main__':
             barrier=dist.barrier,
             disable_block_swap=config.get('disable_block_swap_for_eval', False),
         )
-    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model, previews=previews)
+    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model, previews=previews, phema=phema)
 
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
@@ -1000,6 +1054,9 @@ if __name__ == '__main__':
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(train_dataloader, model_engine)
         loss = model_engine.train_batch(iterator).item()
+        loss = _reduce_dp_scalar(loss, model_engine)
+        if phema is not None:
+            phema.update()
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
