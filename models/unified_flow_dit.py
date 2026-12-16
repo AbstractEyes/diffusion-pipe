@@ -508,6 +508,10 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
         return tuple(features), (target, mask)
 
+    _INACTIVE_EXCLUDE_REGEX = (
+        r'.*(?:^|\.)(?:scene_encoder|scene_conditioners|find_attn|scene_fusion)(?:\.|$).*'
+    )
+
     def get_target_modules(self, target_model, adapter_config=None):
         """Exclude inactive subpaths (find_attn when find_enabled=False, cond_bridge.scene_fusion,
         scene_encoder, scene_conditioners) so DeepSpeed DDP never wraps unused trainable weights."""
@@ -516,6 +520,19 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         inactive_tokens = ('.find_attn.', '.scene_fusion.', 'scene_encoder.', 'scene_conditioners.')
         raw = super().get_target_modules(target_model, adapter_config)
         return [m for m in raw if not any(tok in m for tok in inactive_tokens)]
+
+    def configure_adapter(self, adapter_config):
+        """Prevent PEFT suffix matching (`blocks.0.qkv` -> `scene_encoder.blocks.0.qkv`) from
+        attaching dead trainable LoRA layers onto inactive subpaths."""
+        cfg = dict(adapter_config)
+        if not cfg.get('exclude_modules') and not cfg.get('target_modules'):
+            cfg['exclude_modules'] = self._INACTIVE_EXCLUDE_REGEX
+        super().configure_adapter(cfg)
+        if not adapter_config.get('target_modules'):
+            inactive = ('.find_attn.', '.scene_fusion.', 'scene_encoder.', 'scene_conditioners.')
+            for name, p in self.transformer.named_parameters():
+                if p.requires_grad and any(tok in name for tok in inactive):
+                    p.requires_grad_(False)
 
     def to_layers(self):
         t = self.transformer
