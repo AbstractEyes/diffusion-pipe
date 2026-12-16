@@ -354,12 +354,21 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         if weights_path is not None:
             raw_sd = safetensors.torch.load_file(str(weights_path), device='cpu')
             cleaned = {(k[6:] if k.startswith('model.') else k): v for k, v in raw_sd.items()}
-            # Auto-attach scene_conditioners if checkpoint carries them
+            # Auto-attach scene_conditioners & scene_encoder if checkpoint carries them
             sc_keys = [k for k in cleaned if k.startswith('scene_conditioners.')]
             if sc_keys and len(model.scene_conditioners) == 0:
+                sc_meta = cfg_src.get('attached_scene_conditioner') or {}
                 sc_layers = sorted({int(k.split('.')[1]) for k in sc_keys})
-                sc_dim = int(cfg_src.get('attached_scene_dim', dit_cfg.hidden_dim))
-                model.attach_scene_conditioner(scene_dim=sc_dim, layer_indices=sc_layers)
+                sc_dim = int(sc_meta.get('scene_dim', cfg_src.get('attached_scene_dim', dit_cfg.hidden_dim)))
+                sc_heads = int(sc_meta.get('num_heads', dit_cfg.num_heads))
+                model.attach_scene_conditioner(scene_dim=sc_dim, layer_indices=sc_layers, num_heads=sc_heads)
+            se_keys = [k for k in cleaned if k.startswith('scene_encoder.')]
+            if se_keys and model.scene_encoder is None:
+                from geofractal.model.unified_flow_dit import LuciaSceneDocumentEncoderConfig
+                se_meta = cfg_src.get('attached_scene_encoder') or {}
+                se_fields = set(LuciaSceneDocumentEncoderConfig.__dataclass_fields__.keys())
+                se_kwargs = {k: v for k, v in se_meta.items() if k in se_fields}
+                model.attach_scene_encoder(LuciaSceneDocumentEncoderConfig(**se_kwargs))
             strict = bool(self.model_config.get('strict_load', True))
             model.load_state_dict(cleaned, strict=strict)
 
@@ -382,6 +391,8 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     halo_min_tokens=int(spec.get('halo_min_tokens', 2)),
                     halo_radius=int(spec.get('halo_radius', 1)),
                     allow_unmasked=bool(spec.get('allow_unmasked', False)),
+                    mask_mode=str(spec.get('mask_mode', 'true')),
+                    member_dropout=float(spec.get('member_dropout', 0.0)),
                     use_cond=bool(spec.get('use_cond', True)),
                 )
 
@@ -459,7 +470,11 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
         # If snappable mask experts are attached, build [B, K, gh, gw] write gates (with tiny-mask halo)
         if self.transformer is not None and len(self.transformer.mask_experts) > 0:
-            from geofractal.model.unified_flow_dit import downsample_pixel_mask_to_tokens, expand_tiny_mask_halo
+            from geofractal.model.unified_flow_dit import (
+                apply_mask_control_mode,
+                downsample_pixel_mask_to_tokens,
+                expand_tiny_mask_halo,
+            )
             gh, gw = h // self.patch_size, w // self.patch_size
             expert_names = list(self.transformer.mask_experts.keys())
             gate_channels = []
@@ -471,21 +486,32 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     raw = inputs.get(f'mask_{cfg.mask_domain}')
                 if raw is None and len(expert_names) == 1:
                     raw = raw_spatial
-                if raw is None:
+                if raw is None or cfg.allow_unmasked or cfg.mask_mode == 'unmasked':
                     g2d = (
                         torch.ones((bs, gh, gw), device=device, dtype=torch.float32)
-                        if cfg.allow_unmasked
+                        if (cfg.allow_unmasked or cfg.mask_mode == 'unmasked')
                         else torch.zeros((bs, gh, gw), device=device, dtype=torch.float32)
                     )
                 else:
                     g2d = downsample_pixel_mask_to_tokens(raw.to(device=device), gh, gw, mode='area').view(bs, gh, gw)
                     if cfg.halo_min_tokens > 0 and cfg.halo_radius > 0:
                         g2d = expand_tiny_mask_halo(g2d, min_tokens=cfg.halo_min_tokens, halo_radius=cfg.halo_radius)
+                    if cfg.mask_mode == 'wrong_mask':
+                        g2d = apply_mask_control_mode(g2d, mode='wrong_mask')
                 gate_channels.append(g2d)
             expert_gates = torch.stack(gate_channels, dim=1)  # [B, K, gh, gw]
             features.append(expert_gates)
 
         return tuple(features), (target, mask)
+
+    def get_target_modules(self, target_model, adapter_config=None):
+        """Exclude inactive subpaths (find_attn when find_enabled=False, cond_bridge.scene_fusion,
+        scene_encoder, scene_conditioners) so DeepSpeed DDP never wraps unused trainable weights."""
+        if adapter_config and adapter_config.get('target_modules'):
+            return list(adapter_config['target_modules'])
+        inactive_tokens = ('.find_attn.', '.scene_fusion.', 'scene_encoder.', 'scene_conditioners.')
+        raw = super().get_target_modules(target_model, adapter_config)
+        return [m for m in raw if not any(tok in m for tok in inactive_tokens)]
 
     def to_layers(self):
         t = self.transformer
@@ -557,13 +583,18 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             name = getattr(p, 'original_name', '')
             low = name.lower()
 
+            # Freeze subpaths inactive in the pipeline forward (find_enabled=False, no scene_cond)
+            if '.find_attn.' in low or '.scene_fusion.' in low:
+                p.requires_grad_(False)
+                continue
+
             # Resolve component LR (0 -> freeze!)
             if low.startswith('cond_bridge.'):
                 comp_lr = base_lr if cb_lr is None else float(cb_lr)
             elif low.startswith('mask_experts.'):
                 comp_lr = base_lr if me_lr is None else float(me_lr)
             elif low.startswith(('scene_encoder.', 'scene_conditioners.')):
-                comp_lr = base_lr if sc_lr is None else float(sc_lr)
+                comp_lr = 0.0 if sc_lr is None else float(sc_lr)
             else:
                 comp_lr = base_lr if trunk_lr is None else float(trunk_lr)
 
