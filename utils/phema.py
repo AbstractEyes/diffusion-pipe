@@ -183,14 +183,16 @@ class DualMuonAdamOptimizer(Optimizer):
             )
         if self._adam_groups:
             adam_cls = torch.optim.AdamW if use_adamw else torch.optim.Adam
-            all_cuda = all(p.is_cuda for g in self._adam_groups for p in g["params"])
+            adam_params_flat = [p for g in self._adam_groups for p in g["params"]]
+            all_cuda = all(p.is_cuda for p in adam_params_flat)
+            single_dtype = len({p.dtype for p in adam_params_flat}) <= 1
             self.adam_opt = adam_cls(
                 self._adam_groups,
                 lr=float(lr),
                 betas=tuple(betas),
                 eps=float(eps),
                 weight_decay=float(weight_decay),
-                fused=all_cuda,
+                fused=(all_cuda and single_dtype),
             )
 
         # Share exact live param_group dicts with PyTorch LR schedulers & DeepSpeed

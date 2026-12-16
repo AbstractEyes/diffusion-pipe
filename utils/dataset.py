@@ -422,13 +422,16 @@ class SizeBucketDataset:
     def add_text_embedding_dataset(self, te_dataset):
         self.text_embedding_datasets.append(te_dataset)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx, parity_uncond_u=None):
         idx = idx % len(self.iteration_order)
         entry = self.iteration_order[idx]
 
         ret = self.latent_dataset[entry['latents_idx']]
 
-        use_uncond = UNCOND_FRACTION > 0 and random.random() < UNCOND_FRACTION
+        if parity_uncond_u is not None:
+            use_uncond = UNCOND_FRACTION > 0 and float(parity_uncond_u) < UNCOND_FRACTION
+        else:
+            use_uncond = UNCOND_FRACTION > 0 and random.random() < UNCOND_FRACTION
         if use_uncond:
             caption = ''
         else:
@@ -459,6 +462,21 @@ def _stable_str_seed(text, base_seed=0):
     return int(base_seed) + h
 
 
+def _parity_slot_id(bucket_id: int, sample_pos: int) -> int:
+    import hashlib
+    digest = hashlib.blake2b(f'slot:{int(bucket_id)}:{int(sample_pos)}'.encode('utf-8'), digest_size=8).digest()
+    return int.from_bytes(digest, 'little') & 0x7FFFFFFFFFFFFFFF
+
+
+def _parity_unit_float(seed: int, epoch: int, slot: int, tag: str) -> float:
+    import hashlib
+    digest = hashlib.blake2b(
+        f'{tag}:{int(seed)}:{int(epoch)}:{int(slot)}'.encode('utf-8'),
+        digest_size=8,
+    ).digest()
+    return int.from_bytes(digest, 'little') / float(1 << 64)
+
+
 # Logical concatenation of multiple SizeBucketDataset, for the same size bucket. It returns items
 # as batches. Supports scene_batch_mode in {'legacy', 'mixed', 'homogeneous', 'stratified'}.
 class ConcatenatedBatchedDataset:
@@ -467,6 +485,9 @@ class ConcatenatedBatchedDataset:
         self.post_init_called = False
         self.scene_batch_mode = 'legacy'
         self.base_seed = 0
+        self.bucket_id = 0
+        self.parity_rng_seed = None
+        self.parity_epoch = 1
 
     def post_init(
         self,
@@ -476,6 +497,8 @@ class ConcatenatedBatchedDataset:
         data_parallel_world_size: int,
         scene_batch_mode: str = 'legacy',
         base_seed: int = 0,
+        bucket_id: int = 0,
+        parity_rng_seed=None,
     ):
         self.data_parallel_rank = data_parallel_rank
         self.data_parallel_world_size = data_parallel_world_size
@@ -483,6 +506,8 @@ class ConcatenatedBatchedDataset:
         if self.scene_batch_mode not in ('legacy', 'mixed', 'homogeneous', 'stratified'):
             raise ValueError(f"Unknown scene_batch_mode={self.scene_batch_mode!r}")
         self.base_seed = int(base_seed)
+        self.bucket_id = int(bucket_id)
+        self.parity_rng_seed = None if parity_rng_seed is None else int(parity_rng_seed)
 
         size_bucket = self.datasets[0].size_bucket
         for ds in self.datasets:
@@ -591,7 +616,21 @@ class ConcatenatedBatchedDataset:
         assert self.post_init_called
         start_idx = idx * self.global_batch_size + self.data_parallel_rank * self.batch_size
         end_idx = start_idx + self.batch_size
-        return [self.datasets[i.item()][j.item()] for i, j in self.iteration_order[start_idx : end_idx]]
+        if self.parity_rng_seed is None:
+            return [self.datasets[i.item()][j.item()] for i, j in self.iteration_order[start_idx : end_idx]]
+        items = []
+        for offset, (i, j) in enumerate(self.iteration_order[start_idx : end_idx]):
+            slot = _parity_slot_id(self.bucket_id, start_idx + offset)
+            u = _parity_unit_float(self.parity_rng_seed, self.parity_epoch, slot, 'uncond')
+            ds = self.datasets[i.item()]
+            try:
+                ex = ds.__getitem__(j.item(), parity_uncond_u=u)
+            except TypeError:
+                ex = ds[j.item()]
+            ex = dict(ex)
+            ex['_parity_slot'] = torch.tensor(slot, dtype=torch.int64)
+            items.append(ex)
+        return items
 
     def _make_divisible_by(self, n):
         new_length = (len(self.iteration_order) // n) * n
@@ -1297,6 +1336,8 @@ class Dataset:
         self.scene_batch_mode = str(dataset_config.get('scene_batch_mode', 'legacy')).lower()
         self.reshuffle_each_epoch = bool(dataset_config.get('reshuffle_each_epoch', False))
         self.base_seed = int(dataset_config.get('scene_batch_seed', 0))
+        self.parity_rng_seed = None
+        self.parity_epoch = 1
         if not skip_dataset_validation:
             self.model.model_specific_dataset_config_validation(self.dataset_config)
 
@@ -1321,6 +1362,21 @@ class Dataset:
             )
             self.directory_datasets.append(directory_dataset)
 
+    def enable_parity_rng(self, seed: int):
+        """Enable deterministic per-sample parity slot IDs and uncond draws invariant to world_size/GA."""
+        self.parity_rng_seed = int(seed)
+        if self.post_init_called:
+            for bucket in self.buckets:
+                bucket.parity_rng_seed = self.parity_rng_seed
+                bucket.parity_epoch = self.parity_epoch
+
+    def set_parity_epoch(self, epoch: int):
+        """Synchronize epoch counter for parity RNG across all buckets."""
+        self.parity_epoch = int(epoch)
+        if self.post_init_called:
+            for bucket in self.buckets:
+                bucket.parity_epoch = self.parity_epoch
+
     def _rebuild_global_order(self, epoch: int = 0):
         iteration_order = []
         for i, bucket in enumerate(self.buckets):
@@ -1338,9 +1394,11 @@ class Dataset:
 
     def set_epoch(self, epoch: int):
         """Re-shuffle scene/size batch pairings deterministically for `epoch` across all DP ranks."""
+        self.parity_epoch = int(epoch)
         if not self.post_init_called:
             return
         for bucket in self.buckets:
+            bucket.parity_epoch = self.parity_epoch
             bucket.build_epoch_order(epoch=epoch)
         self._rebuild_global_order(epoch=epoch)
 
@@ -1359,7 +1417,7 @@ class Dataset:
         for datasets in datasets_by_size_bucket.values():
             self.buckets.append(ConcatenatedBatchedDataset(datasets))
 
-        for bucket in self.buckets:
+        for bucket_idx, bucket in enumerate(self.buckets):
             bucket.post_init(
                 global_batch_size,
                 global_batch_size_image,
@@ -1367,7 +1425,10 @@ class Dataset:
                 data_parallel_world_size,
                 scene_batch_mode=self.scene_batch_mode,
                 base_seed=self.base_seed,
+                bucket_id=bucket_idx,
+                parity_rng_seed=self.parity_rng_seed,
             )
+            bucket.parity_epoch = self.parity_epoch
 
         self._rebuild_global_order(epoch=0)
         if DEBUG:
@@ -1393,9 +1454,14 @@ class Dataset:
     # Each feature can be a tensor, list, or single item.
     def _collate(self, examples):
         ret = {}
+        domain_mask_keys = set()
+        for ex in examples:
+            for k in ex:
+                if k.startswith('mask_'):
+                    domain_mask_keys.add(k)
         for key in examples[0]:
-            if key == 'mask':
-                continue  # mask is handled specially below
+            if key == 'mask' or key in domain_mask_keys:
+                continue  # masks are handled specially below
             features = [example[key] for example in examples]
             if torch.is_tensor(features[0]):
                 shape = features[0].shape
@@ -1403,7 +1469,24 @@ class Dataset:
                     # if we can form a single batched tensor, do it
                     features = torch.stack(features)
             ret[key] = features
-        # Only some items in the batch might have valid mask.
+        # Per-domain masks (`mask_<domain>`): missing entries mean domain absent -> zero-fill (NEVER ones!)
+        for mkey in sorted(domain_mask_keys):
+            dmasks = [example.get(mkey, None) for example in examples]
+            dshape = None
+            ddtype = torch.float32
+            for dm in dmasks:
+                if dm is not None:
+                    assert dshape is None or dm.shape == dshape
+                    dshape = dm.shape
+                    ddtype = dm.dtype
+            if dshape is not None:
+                ret[mkey] = torch.stack([
+                    torch.zeros(dshape, dtype=ddtype) if dm is None else dm
+                    for dm in dmasks
+                ])
+            else:
+                ret[mkey] = None
+        # Only some items in the batch might have valid global spatial mask.
         masks = [example['mask'] for example in examples]
         # See if we have any valid masks. If we do, they should all have the same shape.
         shape = None
@@ -1751,6 +1834,9 @@ class PipelineDataLoader:
             if getattr(self.dataset, 'reshuffle_each_epoch', False) and hasattr(self.dataset, 'set_epoch'):
                 self.dataset.set_epoch(self.epoch)
                 self.recreate_dataloader = True
+            elif getattr(self.dataset, 'parity_rng_seed', None) is not None and hasattr(self.dataset, 'set_parity_epoch'):
+                self.dataset.set_parity_epoch(self.epoch)
+                self.recreate_dataloader = True
             if self.recreate_dataloader:
                 self._create_dataloader()
                 self.recreate_dataloader = False
@@ -1776,13 +1862,15 @@ class PipelineDataLoader:
 
     def _pull_batches_from_dataloader(self):
         for batch in self.dataloader:
+            if getattr(self.dataset, 'parity_rng_seed', None) is not None and isinstance(batch, dict):
+                batch['_parity_epoch'] = self.epoch
             features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
-            target, mask = label
+            target, *rest_label = label
             # The target depends on the noise, so we must broadcast it from the first stage to the last.
             # NOTE: I had to patch the pipeline parallel TrainSchedule so that the LoadMicroBatch commands
             # would line up on the first and last stage so that this doesn't deadlock.
             target = self._broadcast_target(target)
-            label = (target, mask)
+            label = (target, *rest_label)
             self.num_batches_pulled += 1
             for micro_batch in split_batch((features, label), self.gradient_accumulation_steps):
                 yield micro_batch

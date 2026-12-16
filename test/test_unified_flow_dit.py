@@ -38,12 +38,14 @@ def _install_cpu_stubs():
             sys.modules['deepspeed.utils.logging'] = ds_log
             sys.modules['deepspeed.comm'] = ds_comm
             sys.modules['deepspeed.comm.comm'] = ds_comm
+    import importlib.machinery
     for name in ('peft', 'accelerate', 'imageio', 'diffusers', 'torchvision'):
         if name not in sys.modules:
             try:
                 __import__(name)
             except ImportError:
                 m = types.ModuleType(name)
+                m.__spec__ = importlib.machinery.ModuleSpec(name, None)
                 if name == 'imageio':
                     m.config = types.SimpleNamespace(video_extensions=[])
                 elif name == 'diffusers':
@@ -52,8 +54,10 @@ def _install_cpu_stubs():
                     )
                 elif name == 'torchvision':
                     m.transforms = types.ModuleType('torchvision.transforms')
+                    m.transforms.__spec__ = importlib.machinery.ModuleSpec('torchvision.transforms', None)
                     m.transforms.InterpolationMode = types.SimpleNamespace(BICUBIC=None, BILINEAR=None, LANCZOS=None)
                     m.transforms.functional = types.ModuleType('torchvision.transforms.functional')
+                    m.transforms.functional.__spec__ = importlib.machinery.ModuleSpec('torchvision.transforms.functional', None)
                     sys.modules['torchvision.transforms'] = m.transforms
                     sys.modules['torchvision.transforms.functional'] = m.transforms.functional
                 sys.modules[name] = m
@@ -383,12 +387,278 @@ def test_preview_sampling_and_dummy_offloader_safe():
     print('test_preview_sampling_and_dummy_offloader_safe OK')
 
 
+def test_parity_rng_invariant_across_world_size_ga_and_mbs():
+    """Verify deterministic_parity_rng produces bit-identical (uncond, t, noise, target) per sample
+    across 1-GPU GA=4, 2-GPU DDP GA=2, 4-GPU DDP GA=1, and 4-GPU DDP GA=2 (mbs=2).
+    """
+    from utils import dataset as ds_mod
+    from utils.dataset import ConcatenatedBatchedDataset, Dataset, split_batch
+
+    class _DummySizeBucket:
+        def __init__(self, n=32):
+            self.size_bucket = (64, 64, 1)
+            self._n = n
+            torch.manual_seed(7)
+            self._latents = [torch.randn(4, 8, 8) for _ in range(n)]
+            self._conds = [torch.randn(5, 32) for _ in range(n)]
+            self._uncond = torch.zeros(5, 32)
+
+        def __len__(self):
+            return self._n
+
+        def __getitem__(self, idx, parity_uncond_u=None):
+            use_uncond = ds_mod.UNCOND_FRACTION > 0 and (
+                float(parity_uncond_u) < ds_mod.UNCOND_FRACTION
+                if parity_uncond_u is not None
+                else False
+            )
+            return {
+                'latents': self._latents[idx],
+                'prompt_embeds': self._uncond if use_uncond else self._conds[idx],
+                'prompt_mask': torch.ones(5, dtype=torch.bool),
+                'mask': None,
+                'mask_face': torch.ones(8, 8) if (idx % 2 == 0) else None,
+                'caption': '' if use_uncond else f'cap_{idx}',
+            }
+
+    old_uf = ds_mod.UNCOND_FRACTION
+    ds_mod.UNCOND_FRACTION = 0.5
+    try:
+        cfg = _tiny_config(with_bridge=False, with_mask_expert=False)
+        cfg['deterministic_parity_rng'] = True
+        cfg['seed'] = 42
+        pipe = UnifiedFlowDiTPipeline(cfg)
+        pipe.load_diffusion_model()
+        dummy_sb = _DummySizeBucket(n=32)
+
+        def _collect_global_step(dp_world: int, ga: int, epoch: int):
+            gbs = 16
+            all_noisy, all_t, all_tgt, all_caps, all_fmasks = [], [], [], [], []
+            for rank in range(dp_world):
+                cbd = ConcatenatedBatchedDataset([dummy_sb])
+                cbd.post_init(
+                    {None: gbs}, {None: gbs},
+                    data_parallel_rank=rank,
+                    data_parallel_world_size=dp_world,
+                    scene_batch_mode='legacy',
+                    base_seed=0,
+                    bucket_id=0,
+                    parity_rng_seed=42,
+                )
+                cbd.parity_epoch = epoch
+                raw_items = cbd[0]
+                batch = Dataset._collate(None, raw_items)
+                # Verify mask_face missing entries zero-filled (never ones!)
+                assert batch['mask_face'] is not None
+                batch['_parity_epoch'] = epoch
+                features, label = pipe.prepare_inputs(batch, timestep_quantile=None)
+                mbs = split_batch((features, label), ga)
+                for feat_mb, lbl_mb in mbs:
+                    all_noisy.append(feat_mb[0])
+                    all_t.append(feat_mb[1])
+                    all_tgt.append(lbl_mb[0])
+                all_caps.extend(batch['caption'])
+                all_fmasks.append(batch['mask_face'])
+            return (
+                torch.cat(all_noisy, dim=0),
+                torch.cat(all_t, dim=0),
+                torch.cat(all_tgt, dim=0),
+                all_caps,
+                torch.cat(all_fmasks, dim=0),
+            )
+
+        ref_e1 = _collect_global_step(dp_world=1, ga=4, epoch=1)
+        for dp_w, ga in [(2, 2), (4, 1), (4, 2), (1, 16)]:
+            cur = _collect_global_step(dp_world=dp_w, ga=ga, epoch=1)
+            assert torch.equal(cur[0], ref_e1[0]), f'noisy_latents mismatch for dp={dp_w}, ga={ga}'
+            assert torch.equal(cur[1], ref_e1[1]), f't mismatch for dp={dp_w}, ga={ga}'
+            assert torch.equal(cur[2], ref_e1[2]), f'target mismatch for dp={dp_w}, ga={ga}'
+            assert cur[3] == ref_e1[3], f'uncond caption dropout mismatch for dp={dp_w}, ga={ga}'
+            assert torch.equal(cur[4], ref_e1[4]), f'mask_face collation mismatch for dp={dp_w}, ga={ga}'
+
+        # Epoch 2 must produce a fresh draw that ALSO matches bit-for-bit across 1-GPU GA=4 vs 4-GPU DDP
+        ref_e2 = _collect_global_step(dp_world=1, ga=4, epoch=2)
+        ddp_e2 = _collect_global_step(dp_world=4, ga=1, epoch=2)
+        assert not torch.equal(ref_e2[1], ref_e1[1]), 'Epoch 2 should advance timestep RNG'
+        assert torch.equal(ref_e2[0], ddp_e2[0]) and torch.equal(ref_e2[1], ddp_e2[1])
+        assert ref_e2[3] == ddp_e2[3]
+    finally:
+        ds_mod.UNCOND_FRACTION = old_uf
+    print('test_parity_rng_invariant_across_world_size_ga_and_mbs OK')
+
+
+def test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity():
+    """Verify multi-step (3 steps) 1-GPU GA=4 vs 4-GPU DDP parity WITH attached Mask-Experts
+    (face + body), MaskGovernedFlowLoss(per_sample_domain_norm=True), DualMuonAdamOptimizer,
+    and 2 of 4 ranks receiving ALL-ZERO face masks (ddp zero-touch + no gradient dilution).
+    """
+    from geofractal.model.unified_flow_dit import load_mask_expert_bundle
+
+    def _me_cfg():
+        cfg = _tiny_config(with_bridge=False, with_mask_expert=False, x0_weight=0.25, grad_weight=0.15)
+        cfg['deterministic_parity_rng'] = True
+        cfg['seed'] = 99
+        cfg['model']['trunk_lr'] = 0.0  # freeze trunk, train face + body experts only
+        cfg['model']['mask_expert_dtype'] = 'float32'
+        cfg['model']['use_mask_governed_loss'] = True
+        cfg['model']['mask_loss_per_sample_norm'] = True
+        cfg['model']['mask_loss_min_domain_tokens'] = 4.0
+        cfg['model']['mask_loss_domain_weights'] = {'face': 2.0, 'body': 1.5}
+        cfg['model']['mask_experts'] = [
+            {'name': 'face', 'mask_domain': 'face', 'layer_indices': [2, 3], 'halo_min_tokens': 2, 'halo_radius': 1},
+            {'name': 'body', 'mask_domain': 'body', 'layer_indices': [2, 3], 'halo_min_tokens': 0},
+        ]
+        return cfg
+
+    torch.manual_seed(321)
+    base_pipe = UnifiedFlowDiTPipeline(_me_cfg())
+    base_pipe.load_diffusion_model()
+    init_sd = {k: v.clone() for k, v in base_pipe.transformer.state_dict().items()}
+
+    # Build 3 steps x 4 microbatches (B=2 per microbatch -> global B=8 per step)
+    # Ranks 2 & 3 have ZERO face pixels (and Rank 3 has ZERO body pixels too!)
+    step_batches = []
+    for step_idx in range(3):
+        mbs = []
+        for rank in range(4):
+            torch.manual_seed(5000 + step_idx * 10 + rank)
+            x0 = torch.randn(2, 4, 8, 8)
+            cond = torch.randn(2, 5, 32)
+            cond_m = torch.ones(2, 5, dtype=torch.bool)
+            face_m = torch.zeros(2, 8, 8)
+            body_m = torch.zeros(2, 8, 8)
+            if rank == 0:
+                face_m[0, 2:4, 2:4] = 1.0  # tiny 1-token face (triggers halo!)
+                body_m[:, 1:6, 1:6] = 1.0
+            elif rank == 1:
+                face_m[:, 1:5, 1:5] = 1.0  # large face
+                body_m[:, 0:7, 0:7] = 1.0
+            elif rank == 2:
+                # empty face on rank 2!
+                body_m[0, 2:6, 2:6] = 1.0
+            # rank 3: empty face AND empty body!
+            slots = torch.tensor([step_idx * 8 + rank * 2, step_idx * 8 + rank * 2 + 1], dtype=torch.int64)
+            mbs.append({
+                'latents': x0,
+                'prompt_embeds': cond,
+                'prompt_mask': cond_m,
+                'mask': None,
+                'mask_face': face_m,
+                'mask_body': body_m,
+                '_parity_slot': slots,
+                '_parity_epoch': 1,
+            })
+        step_batches.append(mbs)
+
+    def _run_1gpu_ga4():
+        p = UnifiedFlowDiTPipeline(_me_cfg())
+        p.load_diffusion_model()
+        p.transformer.load_state_dict(init_sd)
+        p.transformer.train()
+        groups = p.get_param_groups(list(p.transformer.parameters()))
+        opt = DualMuonAdamOptimizer(groups, lr=2e-4, muon_lr=6e-4, weight_decay=0.0)
+        layers = p.to_layers()
+        loss_fn = p.get_loss_fn()
+        losses = []
+        for mbs in step_batches:
+            opt.zero_grad()
+            step_loss = 0.0
+            for raw_mb in mbs:
+                feat, lbl = p.prepare_inputs(raw_mb)
+                cur = feat
+                for layer in layers:
+                    cur = layer(cur)
+                l = loss_fn(cur, lbl)
+                (l / 4.0).backward()
+                step_loss += float(l.item()) / 4.0
+            opt.step()
+            losses.append(step_loss)
+        return p, losses
+
+    def _run_4gpu_ddp():
+        # Maintain 4 independent rank replicas synchronized via exact fp32 all-reduce mean
+        ranks = []
+        for _ in range(4):
+            p = UnifiedFlowDiTPipeline(_me_cfg())
+            p.load_diffusion_model()
+            p.transformer.load_state_dict(init_sd)
+            p.transformer.train()
+            groups = p.get_param_groups(list(p.transformer.parameters()))
+            opt = DualMuonAdamOptimizer(groups, lr=2e-4, muon_lr=6e-4, weight_decay=0.0)
+            ranks.append((p, opt, p.to_layers(), p.get_loss_fn()))
+        losses = []
+        for mbs in step_batches:
+            rank_losses = []
+            for r, (p, opt, layers, loss_fn) in enumerate(ranks):
+                opt.zero_grad()
+                feat, lbl = p.prepare_inputs(mbs[r])
+                cur = feat
+                for layer in layers:
+                    cur = layer(cur)
+                l = loss_fn(cur, lbl)
+                l.backward()
+                # Every trainable param on EVERY rank (including empty-mask ranks 2 & 3!) MUST have non-None grad!
+                for name, param in p.transformer.named_parameters():
+                    if param.requires_grad:
+                        assert param.grad is not None, f'Rank {r} missing grad on {name}!'
+                # Verify empty-mask ranks 2 & 3 produced exact 0.0 local grad on face expert
+                if r in (2, 3):
+                    for name, param in p.transformer.mask_experts['face'].named_parameters():
+                        assert param.grad.abs().max().item() == 0.0, f'Rank {r} leaked non-zero face grad on {name}'
+                rank_losses.append(float(l.item()))
+            # Exact fp32 all-reduce mean across all 4 ranks
+            trainable_names = [n for n, param in ranks[0][0].transformer.named_parameters() if param.requires_grad]
+            for name in trainable_names:
+                avg_g = sum(dict(r_p.transformer.named_parameters())[name].grad.float() for r_p, _, _, _ in ranks) / 4.0
+                for r_p, _, _, _ in ranks:
+                    dict(r_p.transformer.named_parameters())[name].grad.copy_(avg_g)
+            for _, opt, _, _ in ranks:
+                opt.step()
+            losses.append(sum(rank_losses) / 4.0)
+        return ranks[0][0], losses
+
+    p_1g, losses_1g = _run_1gpu_ga4()
+    p_4g, losses_4g = _run_4gpu_ddp()
+
+    for s_idx, (l1, l4) in enumerate(zip(losses_1g, losses_4g)):
+        assert abs(l1 - l4) < 1e-5, f'Step {s_idx+1} loss mismatch: 1g={l1} vs 4g={l4}'
+
+    # Verify post-3-step parameter parity across all face + body expert weights
+    max_w_diff = 0.0
+    for name, p1 in p_1g.transformer.named_parameters():
+        p4 = dict(p_4g.transformer.named_parameters())[name]
+        max_w_diff = max(max_w_diff, (p1.detach() - p4.detach()).abs().max().item())
+    assert max_w_diff < 1e-5, f'3-step Mask-Expert DDP weight drift too high: {max_w_diff}'
+
+    # Verify save_mask_experts -> load_mask_expert_bundle roundtrip & 0.0 outside-mask write!
+    with tempfile.TemporaryDirectory() as td:
+        out_dirs = p_4g.save_mask_experts(Path(td))
+        assert len(out_dirs) == 2
+        fresh = UnifiedFlowDiTPipeline(_tiny_config(with_bridge=False, with_mask_expert=False))
+        fresh.load_diffusion_model()
+        trunk_sd = {k: v for k, v in init_sd.items() if not k.startswith('mask_experts.')}
+        fresh.transformer.load_state_dict(trunk_sd, strict=True)
+        for d in out_dirs:
+            load_mask_expert_bundle(fresh.transformer, d, verify_trunk=True, verify_sha256=True)
+        for ename in ('face', 'body'):
+            for k, v in p_4g.transformer.mask_experts[ename].state_dict().items():
+                assert torch.equal(v, fresh.transformer.mask_experts[ename].state_dict()[k])
+
+    print(
+        f'test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity OK '
+        f'(3-step max_loss_gap={max(abs(a-b) for a,b in zip(losses_1g, losses_4g)):.2e}, '
+        f'max_w_diff={max_w_diff:.2e})'
+    )
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
     test_param_groups_original_names_and_dual_muon_adam_step,
     test_step1_grad_parity_fp32_vs_bf16_comms_and_muon_scale,
     test_preview_sampling_and_dummy_offloader_safe,
+    test_parity_rng_invariant_across_world_size_ga_and_mbs,
+    test_mask_expert_1gpu_ga4_vs_4gpu_ddp_empty_mask_ranks_and_bundle_parity,
 ]
 
 if __name__ == '__main__':

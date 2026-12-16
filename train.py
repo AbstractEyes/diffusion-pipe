@@ -149,6 +149,7 @@ def set_config_defaults(config):
     config.setdefault('eval_before_first_step', True)
     config.setdefault('compile', False)
     config.setdefault('x_axis_examples', False)
+    config.setdefault('deterministic_parity_rng', False)
 
 
 def get_most_recent_run_dir(output_dir):
@@ -332,12 +333,17 @@ if __name__ == '__main__':
     # fresh process happened to start with — unreproducible by construction.
     # Rank-offset so multi-GPU workers do not draw identical streams.
     if (run_seed := config.get('seed', None)) is not None:
-        run_seed = int(run_seed) + get_rank()
-        random.seed(run_seed)
-        np.random.seed(run_seed)
-        torch.manual_seed(run_seed)
+        if config.get('deterministic_parity_rng', False):
+            effective_seed = int(run_seed)
+            seed_note = 'deterministic parity seed (identical across ranks)'
+        else:
+            effective_seed = int(run_seed) + get_rank()
+            seed_note = 'config seed + rank'
+        random.seed(effective_seed)
+        np.random.seed(effective_seed)
+        torch.manual_seed(effective_seed)
         if is_main_process():
-            print(f'Seeded run: seed={run_seed} (config seed + rank)')
+            print(f'Seeded run: seed={effective_seed} ({seed_note})')
 
     resume_from_checkpoint = (
         args.resume_from_checkpoint if args.resume_from_checkpoint is not None
@@ -936,6 +942,11 @@ if __name__ == '__main__':
          grid = model_engine.grid
          model_engine.first_last_stage_group = dist.new_group(ranks=[grid.pp_group[0], grid.pp_group[-1]])
 
+    if config.get('deterministic_parity_rng', False):
+        parity_seed = int(config.get('seed', 0) or 0)
+        if hasattr(train_data, 'enable_parity_rng'):
+            train_data.enable_parity_rng(parity_seed)
+
     train_data.post_init(
         model_engine.grid.get_data_parallel_rank(),
         model_engine.grid.get_data_parallel_world_size(),
@@ -944,6 +955,8 @@ if __name__ == '__main__':
         image_micro_batch_size_per_gpu,
     )
     for eval_data in eval_data_map.values():
+        if config.get('deterministic_parity_rng', False) and hasattr(eval_data, 'enable_parity_rng'):
+            eval_data.enable_parity_rng(int(config.get('seed', 0) or 0))
         eval_data.post_init(
             model_engine.grid.get_data_parallel_rank(),
             model_engine.grid.get_data_parallel_world_size(),
@@ -952,10 +965,17 @@ if __name__ == '__main__':
             eval_image_micro_batch_size_per_gpu,
         )
 
-    # Ensure DP gradient all-reduce preserves fp32 precision whenever adapters or fp32 masters are active.
-    if 'adapter' in config:
+    # Ensure DP gradient all-reduce preserves fp32 precision whenever adapters, fp32 masters,
+    # mask_experts, or DualMuonAdamOptimizer are active (or when explicitly configured).
+    if comm_dt := config.get('communication_data_type', None):
+        communication_data_type = DTYPE_MAP[comm_dt] if isinstance(comm_dt, str) else comm_dt
+    elif 'adapter' in config:
         communication_data_type = config['adapter']['dtype']
-    elif config.get('bf16_master_weights', False):
+    elif (
+        config.get('bf16_master_weights', False)
+        or bool(config['model'].get('mask_experts'))
+        or config['optimizer']['type'].lower() == 'muon_adam_readout'
+    ):
         communication_data_type = torch.float32
     else:
         communication_data_type = config['model']['dtype']

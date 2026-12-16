@@ -17,6 +17,7 @@ Supports:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -146,6 +147,30 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         self.sample_method = str(self.model_config.get('sample_method', 'midpoint')).lower()
         self.sample_power = float(self.model_config.get('sample_power', 1.0))
 
+        # Strict 1-GPU GA vs N-GPU DDP trajectory parity RNG (per-sample keyed, CPU Generator)
+        self.deterministic_parity_rng = bool(config.get('deterministic_parity_rng', False))
+        self.parity_seed = int(config.get('seed', 0) or 0)
+
+        # Mask-expert storage precision (defaults to fp32 to prevent bf16 sub-ULP freeze on zero-born out_proj)
+        me_dt_raw = self.model_config.get('mask_expert_dtype', 'float32')
+        if isinstance(me_dt_raw, torch.dtype):
+            self.mask_expert_dtype = me_dt_raw
+        else:
+            self.mask_expert_dtype = utils_common.DTYPE_MAP[str(me_dt_raw)]
+
+        # Optional per-domain MaskGovernedFlowLoss configuration (per_sample_domain_norm=True for DDP invariance)
+        self.mask_loss_domain_weights = {
+            str(k): float(v) for k, v in (self.model_config.get('mask_loss_domain_weights') or {}).items()
+        }
+        self.mask_loss_domain_grad_weights = {
+            str(k): float(v) for k, v in (self.model_config.get('mask_loss_domain_grad_weights') or {}).items()
+        }
+        self.mask_loss_min_domain_tokens = float(self.model_config.get('mask_loss_min_domain_tokens', 4.0))
+        self.mask_loss_per_sample_norm = bool(self.model_config.get('mask_loss_per_sample_norm', True))
+        self.use_mask_governed_loss = bool(
+            self.model_config.get('use_mask_governed_loss', bool(self.mask_loss_domain_weights))
+        )
+
         # Disambiguate cache namespace by text-encoder slug so Lucia-2B / 0.8B / T5 caches never collide
         te_slug = self.model_config.get('cache_name_suffix')
         if te_slug:
@@ -186,6 +211,10 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
         self.transformer = None
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+
+    @property
+    def has_mask_experts(self) -> bool:
+        return self.transformer is not None and len(self.transformer.mask_experts) > 0
 
     def _load_vae(self):
         from diffusers import AutoencoderKLFlux2
@@ -413,11 +442,13 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     use_cond=bool(spec.get('use_cond', True)),
                 )
 
-        # Apply storage dtypes while keeping readout & norms in high precision
+        # Apply storage dtypes while keeping readout, norms, and mask_experts in high precision
         dtype = self.model_config['dtype']
         transformer_dtype = self.model_config.get('transformer_dtype', dtype)
         for name, p in model.named_parameters():
-            if any(k in name for k in KEEP_IN_HIGH_PRECISION) or p.ndim == 1:
+            if name.startswith('mask_experts.'):
+                p.data = p.data.to(self.mask_expert_dtype)
+            elif any(k in name for k in KEEP_IN_HIGH_PRECISION) or p.ndim == 1:
                 p.data = p.data.to(dtype)
             else:
                 p.data = p.data.to(transformer_dtype)
@@ -437,6 +468,45 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             pe = pe.to(dtype=storage_dt)
         return (pe, inputs['prompt_mask'])
 
+    def _sample_parity_t_and_noise(
+        self,
+        latents: torch.Tensor,
+        slots,
+        epoch: int,
+        t_method: str,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Draw per-sample `(t, noise)` on CPU Generators keyed by `(parity_seed, epoch, slot)`.
+
+        Guarantees bit-identical `(t, noise)` for every sample regardless of `world_size`,
+        `gradient_accumulation_steps`, or `micro_batch_size_per_gpu`.
+        """
+        bs, c, h, w = latents.shape
+        device = latents.device
+        sigmoid_scale = float(self.model_config.get('sigmoid_scale', 1.0))
+        t_list = []
+        noise_list = []
+        for b in range(bs):
+            slot_val = int(slots[b].item()) if torch.is_tensor(slots) else int(slots[b])
+            digest = hashlib.blake2b(
+                f'ufdit:{self.parity_seed}:{int(epoch)}:{slot_val}'.encode('utf-8'),
+                digest_size=8,
+            ).digest()
+            seed_b = int.from_bytes(digest, 'little') & 0x7FFFFFFFFFFFFFFF
+            gen = torch.Generator(device='cpu').manual_seed(seed_b)
+            if t_method == 'logit_normal':
+                z_b = torch.randn((1,), dtype=torch.float32, generator=gen)
+                t_b = torch.sigmoid(z_b * sigmoid_scale)
+            elif t_method == 'uniform':
+                t_b = torch.rand((1,), dtype=torch.float32, generator=gen)
+            else:
+                raise NotImplementedError(f'Unknown timestep_sample_method: {t_method}')
+            n_b = torch.randn((1, c, h, w), dtype=torch.float32, generator=gen)
+            t_list.append(t_b)
+            noise_list.append(n_b)
+        t = torch.cat(t_list, dim=0).to(device=device, dtype=torch.float32)
+        noise = torch.cat(noise_list, dim=0).to(device=device, dtype=latents.dtype)
+        return t, noise
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = self._normalize_latents_4d(inputs['latents'])
         bs, _, h, w = latents.shape
@@ -444,40 +514,47 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
         # Sample continuous timestep t in (0, 1): t=0 clean data x0, t=1 pure noise eps
         t_method = self.model_config.get('timestep_sample_method', 'logit_normal')
-        if t_method == 'logit_normal':
-            dist_obj = torch.distributions.normal.Normal(0.0, 1.0)
-            if timestep_quantile is not None:
-                z = dist_obj.icdf(torch.full((bs,), float(timestep_quantile), device=device))
-            else:
-                z = dist_obj.sample((bs,)).to(device)
-            sigmoid_scale = float(self.model_config.get('sigmoid_scale', 1.0))
-            t = torch.sigmoid(z * sigmoid_scale)
-        elif t_method == 'uniform':
-            if timestep_quantile is not None:
-                t = torch.full((bs,), float(timestep_quantile), device=device)
-            else:
-                t = torch.rand((bs,), device=device)
+        parity_slots = inputs.get('_parity_slot', None)
+        parity_epoch = int(inputs.get('_parity_epoch', 1))
+        if self.deterministic_parity_rng and timestep_quantile is None and parity_slots is not None:
+            t, noise = self._sample_parity_t_and_noise(latents, parity_slots, parity_epoch, t_method)
         else:
-            raise NotImplementedError(f'Unknown timestep_sample_method: {t_method}')
+            if t_method == 'logit_normal':
+                dist_obj = torch.distributions.normal.Normal(0.0, 1.0)
+                if timestep_quantile is not None:
+                    z = dist_obj.icdf(torch.full((bs,), float(timestep_quantile), device=device))
+                else:
+                    z = dist_obj.sample((bs,)).to(device)
+                sigmoid_scale = float(self.model_config.get('sigmoid_scale', 1.0))
+                t = torch.sigmoid(z * sigmoid_scale)
+            elif t_method == 'uniform':
+                if timestep_quantile is not None:
+                    t = torch.full((bs,), float(timestep_quantile), device=device)
+                else:
+                    t = torch.rand((bs,), device=device)
+            else:
+                raise NotImplementedError(f'Unknown timestep_sample_method: {t_method}')
+            noise = torch.randn_like(latents)
 
         if self.flow_shift != 1.0:
             s = self.flow_shift
             t = (s * t) / (1.0 + (s - 1.0) * t)
         t = t.clamp(1e-3, 1.0 - 1e-3).float()
 
-        noise = torch.randn_like(latents)
         t_exp = t.view(bs, 1, 1, 1)
         noisy_latents = (1.0 - t_exp) * latents + t_exp * noise
         target = noise - latents  # v_target = eps - x0
 
-        # Spatial mask + exact algebraic x0_weight folding into (target, mask)
-        mask = inputs.get('mask', None)
+        # Spatial mask (unfolded raw mask kept separate when MaskGovernedFlowLoss owns x0 folding)
+        raw_spatial = inputs.get('mask', None)
+        mask = raw_spatial
         if mask is not None:
             mask = mask.float()
             if mask.ndim == 3:
                 mask = mask.unsqueeze(1)
             if mask.shape[-2:] != (h, w):
                 mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')
+        raw_spatial_4d = mask
         if self.x0_weight > 0.0:
             if self.x0_time_weighted:
                 w_t = (1.0 + self.x0_weight * (1.0 - t) * (t ** 2)).view(bs, 1, 1, 1)
@@ -490,6 +567,8 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         features = [noisy_latents.to(dtype=storage_dt), t, *conds]
 
         # If snappable mask experts are attached, build [B, K, gh, gw] write gates (with tiny-mask halo)
+        # and optional [B, K, h, w] latent-resolution domain masks for MaskGovernedFlowLoss.
+        domain_masks_lat = None
         if self.transformer is not None and len(self.transformer.mask_experts) > 0:
             from geofractal.model.unified_flow_dit import (
                 apply_mask_control_mode,
@@ -499,7 +578,7 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             gh, gw = h // self.patch_size, w // self.patch_size
             expert_names = list(self.transformer.mask_experts.keys())
             gate_channels = []
-            raw_spatial = inputs.get('mask', None)
+            lat_mask_channels = []
             for ename in expert_names:
                 cfg = self.transformer.mask_expert_configs[ename]
                 raw = inputs.get(f'mask_{ename}')
@@ -520,9 +599,23 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     if cfg.mask_mode == 'wrong_mask':
                         g2d = apply_mask_control_mode(g2d, mode='wrong_mask')
                 gate_channels.append(g2d)
+
+                # Latent-resolution domain mask for MaskGovernedFlowLoss
+                if raw is None:
+                    m_lat = torch.zeros((bs, h, w), device=device, dtype=torch.float32)
+                else:
+                    m_lat = downsample_pixel_mask_to_tokens(raw.to(device=device), h, w, mode='area').view(bs, h, w)
+                    if cfg.mask_mode == 'wrong_mask':
+                        m_lat = apply_mask_control_mode(m_lat, mode='wrong_mask')
+                lat_mask_channels.append(m_lat)
+
             expert_gates = torch.stack(gate_channels, dim=1)  # [B, K, gh, gw]
             features.append(expert_gates)
+            if self.use_mask_governed_loss:
+                domain_masks_lat = torch.stack(lat_mask_channels, dim=1)  # [B, K, h, w]
 
+        if domain_masks_lat is not None:
+            return tuple(features), (target, raw_spatial_4d, t, domain_masks_lat)
         return tuple(features), (target, mask)
 
     _INACTIVE_EXCLUDE_REGEX = (
@@ -569,9 +662,48 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         huber_delta = self.config.get('huber_delta', None)
         smooth_l1_beta = self.config.get('smooth_l1_beta', None)
         norm_mask = self.normalize_spatial_mask
+        per_sample_norm = self.mask_loss_per_sample_norm
+
+        mg_loss = None
+        expert_names: List[str] = []
+        if self.use_mask_governed_loss and self.transformer is not None and len(self.transformer.mask_experts) > 0:
+            from geofractal.model.unified_flow_dit import MaskGovernedFlowLoss
+            expert_names = list(self.transformer.mask_experts.keys())
+            dom_w = {
+                ename: self.mask_loss_domain_weights.get(
+                    ename,
+                    self.mask_loss_domain_weights.get(self.transformer.mask_expert_configs[ename].mask_domain, 1.0),
+                )
+                for ename in expert_names
+            }
+            dom_gw = {
+                ename: self.mask_loss_domain_grad_weights.get(
+                    ename,
+                    self.mask_loss_domain_grad_weights.get(
+                        self.transformer.mask_expert_configs[ename].mask_domain, grad_weight
+                    ),
+                )
+                for ename in expert_names
+            }
+            mg_loss = MaskGovernedFlowLoss(
+                base_weight=float(self.model_config.get('mask_loss_base_weight', 1.0)),
+                x0_weight=self.x0_weight,
+                x0_time_weighted=self.x0_time_weighted,
+                grad_weight=grad_weight,
+                domain_weights=dom_w,
+                domain_grad_weights=dom_gw,
+                min_domain_tokens=self.mask_loss_min_domain_tokens,
+                per_sample_domain_norm=per_sample_norm,
+            )
 
         def loss_fn(output, label):
-            target, mask = label
+            if mg_loss is not None and len(label) >= 4:
+                target, spatial_mask, t_batch, domain_masks_lat = label[:4]
+                sm = spatial_mask if (spatial_mask is not None and spatial_mask.numel() > 0) else None
+                dm = {ename: domain_masks_lat[:, idx] for idx, ename in enumerate(expert_names)}
+                return mg_loss(output, target, t_batch, domain_masks=dm, spatial_loss_mask=sm)['loss']
+
+            target, mask = label[:2]
             with torch.autocast('cuda', enabled=False):
                 out_f = output.float()
                 tgt_f = target.to(device=out_f.device, dtype=torch.float32)
@@ -582,11 +714,17 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                 else:
                     per_elem = F.mse_loss(out_f, tgt_f, reduction='none')
 
-                if mask.numel() > 0:
+                if mask is not None and mask.numel() > 0:
                     m_f = mask.to(device=out_f.device, dtype=torch.float32)
                     per_elem = per_elem * m_f
                     if norm_mask:
-                        loss = per_elem.mean() / m_f.mean().clamp_min(1e-6)
+                        if per_sample_norm:
+                            loss = (
+                                per_elem.mean(dim=(1, 2, 3))
+                                / m_f.mean(dim=(1, 2, 3)).clamp_min(1e-6)
+                            ).mean()
+                        else:
+                            loss = per_elem.mean() / m_f.mean().clamp_min(1e-6)
                     else:
                         loss = per_elem.mean()
                 else:
@@ -599,6 +737,17 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             return loss
 
         return loss_fn
+
+    def save_mask_experts(self, save_dir: Path) -> List[Path]:
+        """Export every attached snappable mask expert to `save_dir/mask_experts/<name>`."""
+        if not self.has_mask_experts:
+            return []
+        from geofractal.model.unified_flow_dit import save_mask_expert_bundle
+        out_dirs: List[Path] = []
+        root = Path(save_dir) / 'mask_experts'
+        for ename in self.transformer.mask_experts.keys():
+            out_dirs.append(save_mask_expert_bundle(self.transformer, ename, root / ename))
+        return out_dirs
 
     def get_param_groups(self, parameters):
         """Split parameters into clean `muon_adam_readout` & scoped zero-decay groups.

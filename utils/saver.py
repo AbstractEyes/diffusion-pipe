@@ -132,10 +132,23 @@ class Saver:
     def save_model(self, name):
         if is_main_process():
             print(f'Saving model to directory {name}')
-        if self.is_adapter:
+        has_mask_experts = bool(getattr(self.model, 'has_mask_experts', False))
+        mask_experts_only = bool(self.config.get('model', {}).get('save_mask_experts_only', False))
+        if mask_experts_only and has_mask_experts and not self.is_adapter:
+            save_dir = self.save_root / name
+            if is_main_process():
+                os.makedirs(save_dir, exist_ok=True)
+                self.model.save_mask_experts(save_dir)
+                shutil.copy(self.args.config, save_dir)
+            dist.barrier()
+        elif self.is_adapter:
             self.save_adapter(name)
+            if has_mask_experts and is_main_process() and hasattr(self.model, 'save_mask_experts'):
+                self.model.save_mask_experts(self.save_root / name)
         else:
             self.save_full_model(name)
+            if has_mask_experts and is_main_process() and hasattr(self.model, 'save_mask_experts'):
+                self.model.save_mask_experts(self.save_root / name)
         self._save_phema_shadows(name)
         if self.previews is not None:
             self.previews.render(name, self.model_engine.global_steps)
