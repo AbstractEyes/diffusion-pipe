@@ -301,14 +301,16 @@ class CommonPipeline:
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':
-            peft_config = peft.LoraConfig(
+            lora_kwargs = dict(
                 r=adapter_config['rank'],
                 lora_alpha=adapter_config['alpha'],
                 lora_dropout=adapter_config['dropout'],
                 bias='none',
                 target_modules=target_linear_modules,
-                exclude_modules=exclude_modules,
             )
+            if exclude_modules is not None:
+                lora_kwargs['exclude_modules'] = exclude_modules
+            peft_config = peft.LoraConfig(**lora_kwargs)
         elif adapter_type == 'lokr':
             peft_config = peft.LoKrConfig(
                 r=adapter_config['rank'],

@@ -120,6 +120,12 @@ def set_config_defaults(config):
     if 'adapter' in config:
         adapter_config = config['adapter']
         adapter_type = adapter_config['type']
+        if 'alpha' in adapter_config and adapter_config['alpha'] != adapter_config['rank']:
+            if model_config.get('type') != 'unified_flow_dit':
+                raise NotImplementedError(
+                    'Custom adapter alpha != rank is only supported for model.type="unified_flow_dit" '
+                    '(ComfyUI safetensors exporters omit .alpha keys and assume alpha == rank).'
+                )
         adapter_config.setdefault('alpha', adapter_config['rank'])
         adapter_config.setdefault('dtype', model_dtype_str)
         adapter_config['dtype'] = DTYPE_MAP[adapter_config['dtype']]

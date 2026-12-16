@@ -217,10 +217,15 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
                     result[key].append(value[i])
         return result
 
-    # Exclude manifest-only scheduling columns so editing repeats or scene buckets never
-    # invalidates cached text embeddings (only iteration_order rebuilds).
-    te_cols = [c for c in metadata_dataset.column_names if c not in ('num_repeats', 'scene_bucket')]
-    te_meta = metadata_dataset.select_columns(te_cols)
+    # Only strip manifest-only scheduling columns when Scene Bucketing is active ('scene_bucket'
+    # present): HF datasets.select_columns changes _fingerprint even over identical columns,
+    # so leaving non-scene datasets untouched preserves bit-exact legacy TE cache keys.
+    cols = metadata_dataset.column_names
+    if 'scene_bucket' in cols:
+        te_cols = [c for c in cols if c not in ('num_repeats', 'scene_bucket')]
+        te_meta = metadata_dataset.select_columns(te_cols)
+    else:
+        te_meta = metadata_dataset
     flattened_captions = te_meta.map(flatten_captions, batched=True, keep_in_memory=True, remove_columns=te_meta.column_names)
     te_dataset = _map_and_cache(
         flattened_captions,
@@ -1185,16 +1190,22 @@ class ParquetDirectoryDataset(DirectoryDataset):
 
     def _get_ungrouped_metadata(self, regenerate_cache=False, trust_cache=False):
         from utils.parquet_source import iter_parquet_rows
+        use_scene_col = (
+            self.bucket_manifest is not None
+            or str(self.dataset_config.get('scene_batch_mode', 'legacy')).lower() != 'legacy'
+            or bool(self.directory_config.get('scene_bucket'))
+        )
         d = {
             'image_spec': [],
             'mask_file': [],
             'caption': [],
             'num_repeats': [],
-            'scene_bucket': [],
             'ar_bucket': [],
             'size_bucket': [],
             'is_video': [],
         }
+        if use_scene_col:
+            d['scene_bucket'] = []
         n_total = n_skipped_caption = n_skipped_bucket = 0
         default_bucket = str(self.directory_config.get('scene_bucket', self.path.name))
         for row in iter_parquet_rows(self.source):
@@ -1236,7 +1247,8 @@ class ParquetDirectoryDataset(DirectoryDataset):
             d['mask_file'].append(None)
             d['caption'].append(captions)
             d['num_repeats'].append(repeats)
-            d['scene_bucket'].append(str(sb))
+            if use_scene_col:
+                d['scene_bucket'].append(str(sb))
             d['ar_bucket'].append(ar_bucket)
             d['size_bucket'].append(size_bucket)
             d['is_video'].append(False)
