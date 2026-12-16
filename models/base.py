@@ -8,11 +8,7 @@ from collections import defaultdict
 import types
 _repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 _comfy_root = os.path.join(_repo_root, 'submodules', 'ComfyUI')
-if _comfy_root not in sys.path:
-    sys.path.insert(0, _comfy_root)
-if _repo_root not in sys.path or sys.path.index(_repo_root) > sys.path.index(_comfy_root):
-    if _repo_root in sys.path:
-        sys.path.remove(_repo_root)
+if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
 import peft
@@ -28,8 +24,13 @@ import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
+# Import diffusion-pipe's namespace package `utils` BEFORE adding ComfyUI to sys.path,
+# otherwise PEP 420 resolves `utils` to ComfyUI/utils/__init__.py (a regular package).
 from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE
 from utils.parquet_source import ParquetImageReader, is_parquet_spec, parse_parquet_spec
+
+if _comfy_root not in sys.path:
+    sys.path.insert(1 if sys.path and sys.path[0] == _repo_root else 0, _comfy_root)
 import comfy.utils
 import comfy.sd
 import comfy.sd1_clip
