@@ -854,6 +854,7 @@ class TransformerLayer(nn.Module):
     def __init__(self, model, block_idx: int, block: nn.Module, offloader, expert_names: Sequence[str] = (), autocast_dtype: Optional[torch.dtype] = None):
         super().__init__()
         self.block = block
+        self.axial_rope = model.axial_rope
         self.block_idx = int(block_idx)
         self.offloader = offloader
         self.model = [model]
@@ -890,7 +891,7 @@ class TransformerLayer(nn.Module):
             h, _ = self.block(
                 h,
                 t_emb,
-                m.axial_rope,
+                self.axial_rope,
                 gh,
                 gw,
                 cond=cond,

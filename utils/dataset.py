@@ -204,7 +204,7 @@ class TextEmbeddingDataset:
         return self.te_dataset[self.image_spec_to_te_idx[image_spec][caption_number]]
 
 
-def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_cache, caching_batch_size, dataset_config=None):
+def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_cache, caching_batch_size, dataset_config=None, trust_cache=False):
 
     def flatten_captions(example):
         result = {key: [] for key in example}
@@ -221,12 +221,18 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
     # present): HF datasets.select_columns changes _fingerprint even over identical columns,
     # so leaving non-scene datasets untouched preserves bit-exact legacy TE cache keys.
     cols = metadata_dataset.column_names
-    if 'scene_bucket' in cols:
+    has_scene = 'scene_bucket' in cols
+    if has_scene:
         te_cols = [c for c in cols if c not in ('num_repeats', 'scene_bucket')]
         te_meta = metadata_dataset.select_columns(te_cols)
     else:
         te_meta = metadata_dataset
     flattened_captions = te_meta.map(flatten_captions, batched=True, keep_in_memory=True, remove_columns=te_meta.column_names)
+    te_identity_fp = (
+        Hasher.hash((flattened_captions['image_spec'], flattened_captions['caption'], i))
+        if has_scene
+        else None
+    )
     te_dataset = _map_and_cache(
         flattened_captions,
         map_fn,
@@ -236,6 +242,8 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
         regenerate_cache=regenerate_cache,
         caching_batch_size=caching_batch_size,
         dataset_config=dataset_config,
+        identity_fingerprint=te_identity_fp,
+        trust_cache=trust_cache,
     )
     assert len(te_dataset) == len(flattened_captions)
     return TextEmbeddingDataset(te_dataset, flattened_captions)
@@ -406,9 +414,9 @@ class SizeBucketDataset:
             return 'default'
         return self._scene_buckets[idx % len(self._scene_buckets)]
 
-    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
+    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1, trust_cache=False):
         print(f'caching text embeddings: {self.size_bucket}')
-        te_dataset = _cache_text_embeddings(self.metadata_dataset, map_fn, i, self.cache_dir, regenerate_cache, caching_batch_size, dataset_config=self.dataset_config)
+        te_dataset = _cache_text_embeddings(self.metadata_dataset, map_fn, i, self.cache_dir, regenerate_cache, caching_batch_size, dataset_config=self.dataset_config, trust_cache=trust_cache)
         self.text_embedding_datasets.append(te_dataset)
 
     def add_text_embedding_dataset(self, te_dataset):
@@ -634,9 +642,9 @@ class ARBucketDataset:
         for ds in self.size_buckets:
             ds.cache_latents(map_fn, regenerate_cache=regenerate_cache, trust_cache=trust_cache, caching_batch_size=caching_batch_size)
 
-    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
+    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1, trust_cache=False):
         print(f'caching text embeddings: {self.ar_frames}')
-        te_dataset = _cache_text_embeddings(self.metadata_dataset, map_fn, i, self.cache_dir, regenerate_cache, caching_batch_size, dataset_config=self.directory_dataset.dataset_config)
+        te_dataset = _cache_text_embeddings(self.metadata_dataset, map_fn, i, self.cache_dir, regenerate_cache, caching_batch_size, dataset_config=self.directory_dataset.dataset_config, trust_cache=trust_cache)
         for size_bucket_dataset in self.size_buckets:
             size_bucket_dataset.add_text_embedding_dataset(te_dataset)
 
@@ -1098,11 +1106,11 @@ class DirectoryDataset:
         for ds in datasets:
             ds.cache_latents(map_fn, regenerate_cache=regenerate_cache, trust_cache=trust_cache, caching_batch_size=caching_batch_size)
 
-    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
+    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1, trust_cache=False):
         print(f'caching text embeddings: {self.path}')
         datasets_list = self.size_bucket_datasets if self.use_size_buckets else self.ar_bucket_datasets
         for ds in datasets_list:
-            ds.cache_text_embeddings(map_fn, i, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size)
+            ds.cache_text_embeddings(map_fn, i, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size, trust_cache=trust_cache)
         # TODO: do this separately for is_video True and False for models that support it?
         empty_caption_ds = datasets.Dataset.from_dict({'caption': [''], 'is_video': [False], 'image_spec': [(None, None)]})
         uncond_text_embeddings_ds = _map_and_cache(
@@ -1112,6 +1120,7 @@ class DirectoryDataset:
             cache_file_prefix=f'uncond_text_embeddings_{i}_',
             regenerate_cache=regenerate_cache,
             dataset_config=self.dataset_config,
+            trust_cache=trust_cache,
         )
         for size_bucket_ds in self.get_size_bucket_datasets():
             size_bucket_ds.uncond_text_embeddings.append(uncond_text_embeddings_ds)
@@ -1421,9 +1430,9 @@ class Dataset:
         for ds in self.directory_datasets:
             ds.cache_latents(map_fn, regenerate_cache=regenerate_cache, trust_cache=trust_cache, caching_batch_size=caching_batch_size)
 
-    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1):
+    def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1, trust_cache=False):
         for ds in self.directory_datasets:
-            ds.cache_text_embeddings(map_fn, i, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size)
+            ds.cache_text_embeddings(map_fn, i, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size, trust_cache=trust_cache)
         if self.directory_datasets and hasattr(self.directory_datasets[0], 'uncond_dict'):
             self.model.uncond_dict = self.directory_datasets[0].uncond_dict
 
@@ -1521,7 +1530,7 @@ def _cache_fn(datasets, queue, preprocess_media_file_fn, num_text_encoders, rege
             result['image_spec'] = example['image_spec']
             return result
         for ds in datasets:
-            ds.cache_text_embeddings(text_embedding_map_fn, text_encoder_idx+1, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size)
+            ds.cache_text_embeddings(text_embedding_map_fn, text_encoder_idx+1, regenerate_cache=regenerate_cache, caching_batch_size=caching_batch_size, trust_cache=trust_cache)
 
     # signal that we're done
     queue.put(None)
@@ -1611,7 +1620,7 @@ class DatasetManager:
             ds.cache_metadata(trust_cache=True)
             ds.cache_latents(None, trust_cache=True)
             for i in range(1, len(self.text_encoders)+1):
-                ds.cache_text_embeddings(None, i)
+                ds.cache_text_embeddings(None, i, trust_cache=True)
 
     @torch.no_grad()
     def _handle_task(self, task):
