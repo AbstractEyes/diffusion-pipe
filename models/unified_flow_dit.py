@@ -16,6 +16,7 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -29,8 +30,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.base import BasePipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, is_main_process
+from utils import common as utils_common
+from utils.common import is_main_process
 from utils.offloading import ModelOffloader
+
+
+def _resolve_autocast_dtype(explicit: Optional[torch.dtype] = None) -> torch.dtype:
+    if explicit is not None:
+        return explicit
+    return utils_common.AUTOCAST_DTYPE or torch.bfloat16
+
+
+def _layer_autocast(device: torch.device, dtype: Optional[torch.dtype]):
+    eff = _resolve_autocast_dtype(dtype)
+    if device.type != 'cuda':
+        return contextlib.nullcontext()
+    if eff == torch.float32:
+        return torch.autocast('cuda', enabled=False)
+    return torch.autocast('cuda', dtype=eff)
 
 
 KEEP_IN_HIGH_PRECISION = (
@@ -538,11 +555,12 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         t = self.transformer
         has_me = len(t.mask_experts) > 0
         expert_names = list(t.mask_experts.keys())
-        layers = [InitialLayer(t, self.patch_size, has_mask_experts=has_me)]
+        ac_dt = _resolve_autocast_dtype(self.model_config.get('autocast_dtype'))
+        layers = [InitialLayer(t, self.patch_size, has_mask_experts=has_me, autocast_dtype=ac_dt)]
         if t.cond_bridge is not None:
-            layers.append(CondBridgeLayer(t, has_mask_experts=has_me))
+            layers.append(CondBridgeLayer(t, has_mask_experts=has_me, autocast_dtype=ac_dt))
         for idx, blk in enumerate(t.blocks):
-            layers.append(TransformerLayer(t, idx, blk, self.offloader, expert_names=expert_names))
+            layers.append(TransformerLayer(t, idx, blk, self.offloader, expert_names=expert_names, autocast_dtype=ac_dt))
         layers.append(FinalLayer(t, self.channels, self.patch_size, has_mask_experts=has_me))
         return layers
 
@@ -781,57 +799,59 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
 
 class InitialLayer(nn.Module):
-    def __init__(self, model, patch_size: int = 2, has_mask_experts: bool = False):
+    def __init__(self, model, patch_size: int = 2, has_mask_experts: bool = False, autocast_dtype: Optional[torch.dtype] = None):
         super().__init__()
         self.patch_in = model.patch_in
         self.time_embed = model.time_embed
         self.patch_size = int(patch_size)
         self.has_mask_experts = bool(has_mask_experts)
+        self.autocast_dtype = autocast_dtype
         self.model = [model]
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         if self.has_mask_experts:
             x, t, cond, cond_mask, expert_gates = inputs
         else:
             x, t, cond, cond_mask = inputs
             expert_gates = None
-        if torch.is_grad_enabled():
-            x = x.detach().requires_grad_(True)
-            cond = cond.detach().requires_grad_(True)
-        x_tok, gh, gw = _patchify_4d(x, self.patch_size)
-        h = self.patch_in(x_tok)
-        t_emb = self.time_embed(t)
-        hw = torch.tensor([gh, gw], device=x.device, dtype=torch.int64)
-        if self.has_mask_experts:
-            return make_contiguous(h, t_emb, cond, cond_mask, hw, expert_gates)
-        return make_contiguous(h, t_emb, cond, cond_mask, hw)
+        with _layer_autocast(x.device, self.autocast_dtype):
+            if torch.is_grad_enabled():
+                x = x.detach().requires_grad_(True)
+                cond = cond.detach().requires_grad_(True)
+            x_tok, gh, gw = _patchify_4d(x, self.patch_size)
+            h = self.patch_in(x_tok)
+            t_emb = self.time_embed(t)
+            hw = torch.tensor([gh, gw], device=x.device, dtype=torch.int64)
+            if self.has_mask_experts:
+                return make_contiguous(h, t_emb, cond, cond_mask, hw, expert_gates)
+            return make_contiguous(h, t_emb, cond, cond_mask, hw)
 
 
 class CondBridgeLayer(nn.Module):
-    def __init__(self, model, has_mask_experts: bool = False):
+    def __init__(self, model, has_mask_experts: bool = False, autocast_dtype: Optional[torch.dtype] = None):
         super().__init__()
         self.cond_bridge = model.cond_bridge
         self.has_mask_experts = bool(has_mask_experts)
+        self.autocast_dtype = autocast_dtype
         self.model = [model]
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         if self.has_mask_experts:
             h, t_emb, cond, cond_mask, hw, expert_gates = inputs
         else:
             h, t_emb, cond, cond_mask, hw = inputs
             expert_gates = None
-        scale = float(self.model[0].cond_bridge_scale)
-        if self.cond_bridge is not None and scale != 0.0:
-            cond = self.cond_bridge(cond, cond_valid_mask=cond_mask, scale=scale)
-        if self.has_mask_experts:
-            return make_contiguous(h, t_emb, cond, cond_mask, hw, expert_gates)
-        return make_contiguous(h, t_emb, cond, cond_mask, hw)
+        with _layer_autocast(h.device, self.autocast_dtype):
+            scale = float(self.model[0].cond_bridge_scale)
+            if self.cond_bridge is not None and scale != 0.0:
+                cond = self.cond_bridge(cond, cond_valid_mask=cond_mask, scale=scale)
+            if self.has_mask_experts:
+                return make_contiguous(h, t_emb, cond, cond_mask, hw, expert_gates)
+            return make_contiguous(h, t_emb, cond, cond_mask, hw)
 
 
 class TransformerLayer(nn.Module):
-    def __init__(self, model, block_idx: int, block: nn.Module, offloader, expert_names: Sequence[str] = ()):
+    def __init__(self, model, block_idx: int, block: nn.Module, offloader, expert_names: Sequence[str] = (), autocast_dtype: Optional[torch.dtype] = None):
         super().__init__()
         self.block = block
         self.block_idx = int(block_idx)
@@ -839,6 +859,7 @@ class TransformerLayer(nn.Module):
         self.model = [model]
         self.expert_names = list(expert_names)
         self.has_mask_experts = len(self.expert_names) > 0
+        self.autocast_dtype = autocast_dtype
         sidx = str(block_idx)
         self.layer_mask_experts = nn.ModuleDict({
             ename: mod_map[sidx]
@@ -856,7 +877,6 @@ class TransformerLayer(nn.Module):
             if sidx in mod_map
         })
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         if self.has_mask_experts:
             h, t_emb, cond, cond_mask, hw, expert_gates = inputs
@@ -866,33 +886,34 @@ class TransformerLayer(nn.Module):
         gh, gw = int(hw[0].item()), int(hw[1].item())
         self.offloader.wait_for_block(self.block_idx)
         m = self.model[0]
-        h, _ = self.block(
-            h,
-            t_emb,
-            m.axial_rope,
-            gh,
-            gw,
-            cond=cond,
-            cond_valid_mask=cond_mask,
-            find_enabled=False,
-            return_find_attn=False,
-        )
-        for sname, smod in self.layer_specialists.items():
-            sc = m.specialist_scales.get(sname, 1.0)
-            if sc != 0.0:
-                h = smod(h, t_emb=t_emb, cond=cond, cond_valid_mask=cond_mask, scale=sc)
-        for lname, lmod in self.layer_sliders.items():
-            al = m.slider_alphas.get(lname, 1.0)
-            if al != 0.0:
-                h = lmod(h, t_emb=t_emb, alpha=al)
-        for e_idx, ename in enumerate(self.expert_names):
-            if ename in self.layer_mask_experts:
-                es = m.mask_expert_scales.get(ename, 1.0)
-                if es != 0.0:
-                    gate = expert_gates[:, e_idx].reshape(h.shape[0], gh * gw)
-                    h = self.layer_mask_experts[ename](
-                        h, t_emb=t_emb, cond=cond, cond_valid_mask=cond_mask, write_mask=gate, scale=es
-                    )
+        with _layer_autocast(h.device, self.autocast_dtype):
+            h, _ = self.block(
+                h,
+                t_emb,
+                m.axial_rope,
+                gh,
+                gw,
+                cond=cond,
+                cond_valid_mask=cond_mask,
+                find_enabled=False,
+                return_find_attn=False,
+            )
+            for sname, smod in self.layer_specialists.items():
+                sc = m.specialist_scales.get(sname, 1.0)
+                if sc != 0.0:
+                    h = smod(h, t_emb=t_emb, cond=cond, cond_valid_mask=cond_mask, scale=sc)
+            for lname, lmod in self.layer_sliders.items():
+                al = m.slider_alphas.get(lname, 1.0)
+                if al != 0.0:
+                    h = lmod(h, t_emb=t_emb, alpha=al)
+            for e_idx, ename in enumerate(self.expert_names):
+                if ename in self.layer_mask_experts:
+                    es = m.mask_expert_scales.get(ename, 1.0)
+                    if es != 0.0:
+                        gate = expert_gates[:, e_idx].reshape(h.shape[0], gh * gw)
+                        h = self.layer_mask_experts[ename](
+                            h, t_emb=t_emb, cond=cond, cond_valid_mask=cond_mask, write_mask=gate, scale=es
+                        )
         self.offloader.submit_move_blocks_forward(self.block_idx)
         if self.has_mask_experts:
             return make_contiguous(h, t_emb, cond, cond_mask, hw, expert_gates)
@@ -910,7 +931,6 @@ class FinalLayer(nn.Module):
         self.has_mask_experts = bool(has_mask_experts)
         self.model = [model]
 
-    @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         if self.has_mask_experts:
             h, t_emb, cond, cond_mask, hw, _ = inputs
@@ -918,7 +938,8 @@ class FinalLayer(nn.Module):
             h, t_emb, cond, cond_mask, hw = inputs
         gh, gw = int(hw[0].item()), int(hw[1].item())
         # Strict fp32 readout matches UnifiedFlowDiT.forward (prevents FLUX.2 32ch quantization!)
-        with torch.autocast('cuda', enabled=False):
+        ctx = torch.autocast('cuda', enabled=False) if h.device.type == 'cuda' else contextlib.nullcontext()
+        with ctx:
             hf = h.float()
             tf = t_emb.float()
             shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
