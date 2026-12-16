@@ -217,7 +217,11 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
                     result[key].append(value[i])
         return result
 
-    flattened_captions = metadata_dataset.map(flatten_captions, batched=True, keep_in_memory=True, remove_columns=metadata_dataset.column_names)
+    # Exclude manifest-only scheduling columns so editing repeats or scene buckets never
+    # invalidates cached text embeddings (only iteration_order rebuilds).
+    te_cols = [c for c in metadata_dataset.column_names if c not in ('num_repeats', 'scene_bucket')]
+    te_meta = metadata_dataset.select_columns(te_cols)
+    flattened_captions = te_meta.map(flatten_captions, batched=True, keep_in_memory=True, remove_columns=te_meta.column_names)
     te_dataset = _map_and_cache(
         flattened_captions,
         map_fn,
@@ -1152,6 +1156,10 @@ def _default_parquet_cache_root(directory_config):
 class ParquetDirectoryDataset(DirectoryDataset):
     def __init__(self, directory_config, dataset_config, model_name, framerate=None, round_to_multiple=32, skip_dataset_validation=False):
         from utils.parquet_source import resolve_parquet_source
+        if not directory_config.get('bucket_manifest') and dataset_config.get('bucket_manifest'):
+            directory_config['bucket_manifest'] = dataset_config['bucket_manifest']
+        if not directory_config.get('path') and directory_config.get('cache_root'):
+            directory_config['path'] = directory_config['cache_root']
         self.source = resolve_parquet_source(directory_config, num_proc=NUM_PROC)
         # Optional generic bucket/repeat manifest (e.g. produced by a subject- or
         # scene-bucketing pass). No effect unless 'bucket_manifest' is set.
