@@ -977,14 +977,15 @@ if __name__ == '__main__':
 
     # Optional Post-Hoc Power-Function EMA (pHEMA) tracker on rank 0
     phema = None
-    if config.get('phema_gammas') and is_main_process():
+    phema_gammas = config.get('phema_gammas') or (config.get('phema') or {}).get('gammas')
+    if phema_gammas and is_main_process():
         from utils.phema import PostHocEMA
         named_trainable = [
             (getattr(p, 'original_name', n), p)
             for n, p in pipeline_model.named_parameters()
             if p.requires_grad
         ]
-        phema = PostHocEMA(named_trainable, gammas=config['phema_gammas'])
+        phema = PostHocEMA(named_trainable, gammas=phema_gammas)
 
     step = 1
     examples = global_batch_size
@@ -1051,12 +1052,14 @@ if __name__ == '__main__':
     num_steps = 0
     empty_cuda_cache()
     while True:
+        step_t0 = time.perf_counter()
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(train_dataloader, model_engine)
         loss = model_engine.train_batch(iterator).item()
         loss = _reduce_dp_scalar(loss, model_engine)
         if phema is not None:
             phema.update()
+        step_dt = time.perf_counter() - step_t0
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
@@ -1068,6 +1071,7 @@ if __name__ == '__main__':
 
         if is_main_process() and step % config['logging_steps'] == 0:
             tb_writer.add_scalar(f'train/loss', loss, x_axis)
+            tb_writer.add_scalar(f'train/step_time', step_dt, x_axis)
             if hasattr(optimizer, '_grad_norm'):
                 tb_writer.add_scalar(f'train/grad_norm', optimizer._grad_norm, x_axis)
             if wandb_enable:
