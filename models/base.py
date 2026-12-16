@@ -312,14 +312,16 @@ class CommonPipeline:
                 lora_kwargs['exclude_modules'] = exclude_modules
             peft_config = peft.LoraConfig(**lora_kwargs)
         elif adapter_type == 'lokr':
-            peft_config = peft.LoKrConfig(
+            lokr_kwargs = dict(
                 r=adapter_config['rank'],
                 decompose_factor=adapter_config['decompose_factor'],
                 alpha=adapter_config['alpha'],
                 rank_dropout=adapter_config['rank_dropout'],
                 target_modules=target_linear_modules,
-                exclude_modules=exclude_modules,
             )
+            if exclude_modules is not None:
+                lokr_kwargs['exclude_modules'] = exclude_modules
+            peft_config = peft.LoKrConfig(**lokr_kwargs)
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
         self.peft_config = peft_config
