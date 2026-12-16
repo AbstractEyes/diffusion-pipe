@@ -414,7 +414,11 @@ class UnifiedFlowDiTPipeline(BasePipeline):
             p.original_name = name
 
     def get_conds(self, inputs):
-        return (inputs['prompt_embeds'], inputs['prompt_mask'])
+        storage_dt = self.model_config['dtype']
+        pe = inputs['prompt_embeds']
+        if pe.is_floating_point() and pe.dtype != storage_dt:
+            pe = pe.to(dtype=storage_dt)
+        return (pe, inputs['prompt_mask'])
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = self._normalize_latents_4d(inputs['latents'])
@@ -680,15 +684,17 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         self.offloader.prepare_block_devices_before_forward()
 
     def prepare_block_swap_training(self):
-        self.offloader.enable_block_swap()
-        self.offloader.set_forward_only(False)
-        self.offloader.prepare_block_devices_before_forward()
+        if hasattr(self.offloader, 'enable_block_swap'):
+            self.offloader.enable_block_swap()
+            self.offloader.set_forward_only(False)
+            self.offloader.prepare_block_devices_before_forward()
 
     def prepare_block_swap_inference(self, disable_block_swap=False):
-        if disable_block_swap:
-            self.offloader.disable_block_swap()
-        self.offloader.set_forward_only(True)
-        self.offloader.prepare_block_devices_before_forward()
+        if hasattr(self.offloader, 'disable_block_swap'):
+            if disable_block_swap:
+                self.offloader.disable_block_swap()
+            self.offloader.set_forward_only(True)
+            self.offloader.prepare_block_devices_before_forward()
 
     @torch.no_grad()
     def sample(self, w=512, h=512, conds=None, unconds=None, cfg=None, generator=None, show_progress=True):
@@ -696,13 +702,23 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         if self.sample_method != 'midpoint':
             return super().sample(w=w, h=h, conds=conds, unconds=unconds, cfg=cfg, generator=generator, show_progress=show_progress)
 
-        conds = self.sample_conds if conds is None else conds
-        unconds = self.sample_unconds if unconds is None else unconds
+        conds = getattr(self, 'conds', None) if conds is None else conds
+        unconds = getattr(self, 'unconds', None) if unconds is None else unconds
         cfg = self.sample_cfg if cfg is None else float(cfg)
-        steps = int(getattr(self, '_sample_steps', 25))
-        shift = float(getattr(self, '_sample_shift', self.flow_shift))
+        steps = int(getattr(self, '_sample_steps', self.sample_steps))
+        shift = float(getattr(self, '_sample_shift', self.sample_shift))
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         storage_dt = self.model_config['dtype']
+
+        def _move_conds(cs):
+            return tuple(
+                t.to(device=device, dtype=(storage_dt if t.is_floating_point() else t.dtype))
+                for t in cs
+            )
+
+        conds = _move_conds(conds)
+        if cfg != 1.0 and unconds is not None:
+            unconds = _move_conds(unconds)
 
         gh = (h // self.spatial_compression) // self.patch_size
         gw = (w // self.spatial_compression) // self.patch_size

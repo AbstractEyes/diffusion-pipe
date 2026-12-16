@@ -348,11 +348,47 @@ def test_step1_grad_parity_fp32_vs_bf16_comms_and_muon_scale():
     )
 
 
+def test_preview_sampling_and_dummy_offloader_safe():
+    """Verify [samples] preview midpoint sampler + DummyOffloader block-swap hooks work cleanly."""
+    pipe = UnifiedFlowDiTPipeline(_tiny_config(with_bridge=True, with_mask_expert=False))
+    pipe.load_diffusion_model()
+    pipe.prepare_block_swap_inference(disable_block_swap=True)
+    pipe.prepare_block_swap_training()
+
+    layers = pipe.to_layers()
+    def _pipe_fwd(inp):
+        cur = inp
+        for layer in layers:
+            cur = layer(cur)
+        return cur
+    pipe.pipeline_model = _pipe_fwd
+
+    class _DummyVAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+        def decode(self, z):
+            b, _, h, w = z.shape
+            out = torch.zeros((b, 3, h * 8, w * 8), device=z.device, dtype=torch.float32)
+            return types.SimpleNamespace(sample=out)
+
+    pipe.vae = _DummyVAE()
+    pipe.set_sample_schedule(steps=2, shift=2.5)
+    c = (torch.randn(1, 6, 32, dtype=torch.bfloat16), torch.ones(1, 6, dtype=torch.bool))
+    u = (torch.zeros(1, 6, 32, dtype=torch.bfloat16), torch.ones(1, 6, dtype=torch.bool))
+    gen = torch.Generator(device='cpu').manual_seed(42)
+    img = pipe.sample(w=64, h=64, conds=c, unconds=u, cfg=4.0, generator=gen, show_progress=False)
+    assert img.shape == (64, 64, 3), f'Unexpected preview shape: {img.shape}'
+    assert float(img.min()) >= 0.0 and float(img.max()) <= 1.0
+    print('test_preview_sampling_and_dummy_offloader_safe OK')
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
     test_param_groups_original_names_and_dual_muon_adam_step,
     test_step1_grad_parity_fp32_vs_bf16_comms_and_muon_scale,
+    test_preview_sampling_and_dummy_offloader_safe,
 ]
 
 if __name__ == '__main__':
