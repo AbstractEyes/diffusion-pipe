@@ -167,9 +167,27 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         }
         self.mask_loss_min_domain_tokens = float(self.model_config.get('mask_loss_min_domain_tokens', 4.0))
         self.mask_loss_per_sample_norm = bool(self.model_config.get('mask_loss_per_sample_norm', True))
+
+        # Lever 3: IDF token-weighted gradient balancer (global mean-1 per-sample loss weights)
+        self.use_sample_weights = bool(self.model_config.get('use_sample_weights', True))
+
+        # Lever 4: Flow-form masked abstention (KL(bare, armed) outside each mask)
+        self.abstention_weight = float(self.model_config.get('abstention_weight', 0.0))
+        self.abstention_mode = str(self.model_config.get('abstention_mode', 'union')).strip().lower()
+        if self.abstention_mode not in ('union', 'per_member'):
+            raise ValueError(f"Unknown abstention_mode={self.abstention_mode!r}; expected 'union' or 'per_member'")
+        self.abstention_min_outside_tokens = float(self.model_config.get('abstention_min_outside_tokens', 1.0))
+
         self.use_mask_governed_loss = bool(
-            self.model_config.get('use_mask_governed_loss', bool(self.mask_loss_domain_weights))
+            self.model_config.get(
+                'use_mask_governed_loss',
+                bool(self.mask_loss_domain_weights) or self.abstention_weight > 0.0,
+            )
         )
+        self._last_micro_inputs = None
+        self._in_abstention_ref_pass = False
+        self._pipeline_layers = None
+        self.last_loss_metrics: Dict[str, Any] = {}
 
         # Disambiguate cache namespace by text-encoder slug so Lucia-2B / 0.8B / T5 caches never collide
         te_slug = self.model_config.get('cache_name_suffix')
@@ -613,11 +631,23 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
             expert_gates = torch.stack(gate_channels, dim=1)  # [B, K, gh, gw]
             features.append(expert_gates)
-            if self.use_mask_governed_loss:
+            if self.use_mask_governed_loss or self.abstention_weight > 0.0:
                 domain_masks_lat = torch.stack(lat_mask_channels, dim=1)  # [B, K, h, w]
 
+        sample_weights = None
+        if self.use_sample_weights and inputs.get('sample_weight') is not None:
+            raw_sw = inputs['sample_weight']
+            if torch.is_tensor(raw_sw):
+                sample_weights = raw_sw.to(device=device, dtype=torch.float32).reshape(bs)
+            else:
+                sample_weights = torch.tensor([float(x) for x in raw_sw], device=device, dtype=torch.float32).reshape(bs)
+
         if domain_masks_lat is not None:
+            if sample_weights is not None:
+                return tuple(features), (target, raw_spatial_4d, t, domain_masks_lat, sample_weights)
             return tuple(features), (target, raw_spatial_4d, t, domain_masks_lat)
+        if sample_weights is not None:
+            return tuple(features), (target, mask, sample_weights)
         return tuple(features), (target, mask)
 
     _INACTIVE_EXCLUDE_REGEX = (
@@ -649,15 +679,59 @@ class UnifiedFlowDiTPipeline(BasePipeline):
     def to_layers(self):
         t = self.transformer
         has_me = len(t.mask_experts) > 0
+        if self.abstention_weight > 0.0 and int(self.config.get('pipeline_stages', 1)) > 1:
+            raise ValueError('abstention_weight > 0 requires pipeline_stages == 1 (DDP mode)')
         expert_names = list(t.mask_experts.keys())
         ac_dt = _resolve_autocast_dtype(self.model_config.get('autocast_dtype'))
-        layers = [InitialLayer(t, self.patch_size, has_mask_experts=has_me, autocast_dtype=ac_dt)]
+        capture_abst = has_me and self.abstention_weight > 0.0
+        layers = [
+            InitialLayer(
+                t,
+                self.patch_size,
+                has_mask_experts=has_me,
+                autocast_dtype=ac_dt,
+                owner_pipeline=self,
+                capture_abstention_inputs=capture_abst,
+            )
+        ]
         if t.cond_bridge is not None:
             layers.append(CondBridgeLayer(t, has_mask_experts=has_me, autocast_dtype=ac_dt))
         for idx, blk in enumerate(t.blocks):
             layers.append(TransformerLayer(t, idx, blk, self.offloader, expert_names=expert_names, autocast_dtype=ac_dt))
         layers.append(FinalLayer(t, self.channels, self.patch_size, has_mask_experts=has_me))
+        self._pipeline_layers = layers
         return layers
+
+    @torch.no_grad()
+    def _forward_abstention_ref(
+        self,
+        x_mb: torch.Tensor,
+        t_mb: torch.Tensor,
+        cond_mb: torch.Tensor,
+        cmask_mb: Optional[torch.Tensor],
+        ref_gates: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the pipeline layers under `no_grad` with deterministic experts to obtain `v_bare` or `v_without_k`."""
+        layers = self._pipeline_layers
+        if layers is None:
+            raise RuntimeError('Pipeline layers not initialized before abstention reference forward.')
+        saved_train: List[Tuple[nn.Module, bool]] = []
+        if self.transformer is not None:
+            for mod_map in self.transformer.mask_experts.values():
+                for blk in mod_map.values():
+                    saved_train.append((blk, blk.training))
+                    blk.eval()
+        prev_flag = self._in_abstention_ref_pass
+        self._in_abstention_ref_pass = True
+        try:
+            cur = (x_mb, t_mb, cond_mb, cmask_mb, ref_gates)
+            for layer in layers:
+                cur = layer(cur)
+            return cur.detach()
+        finally:
+            self._in_abstention_ref_pass = prev_flag
+            for blk, was_t in saved_train:
+                blk.train(was_t)
 
     def get_loss_fn(self):
         grad_weight = self.grad_weight
@@ -665,10 +739,12 @@ class UnifiedFlowDiTPipeline(BasePipeline):
         smooth_l1_beta = self.config.get('smooth_l1_beta', None)
         norm_mask = self.normalize_spatial_mask
         per_sample_norm = self.mask_loss_per_sample_norm
+        abst_weight = self.abstention_weight
+        abst_mode = self.abstention_mode
 
         mg_loss = None
         expert_names: List[str] = []
-        if self.use_mask_governed_loss and self.transformer is not None and len(self.transformer.mask_experts) > 0:
+        if (self.use_mask_governed_loss or abst_weight > 0.0) and self.transformer is not None and len(self.transformer.mask_experts) > 0:
             from geofractal.model.unified_flow_dit import MaskGovernedFlowLoss
             expert_names = list(self.transformer.mask_experts.keys())
             dom_w = {
@@ -696,19 +772,63 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                 domain_grad_weights=dom_gw,
                 min_domain_tokens=self.mask_loss_min_domain_tokens,
                 per_sample_domain_norm=per_sample_norm,
+                abstention_weight=abst_weight,
+                abstention_mode=abst_mode,
+                min_outside_tokens=self.abstention_min_outside_tokens,
             )
 
         def loss_fn(output, label):
             if mg_loss is not None and len(label) >= 4:
                 target, spatial_mask, t_batch, domain_masks_lat = label[:4]
+                sw = label[4] if len(label) >= 5 else None
                 sm = spatial_mask if (spatial_mask is not None and spatial_mask.numel() > 0) else None
                 dm = {ename: domain_masks_lat[:, idx] for idx, ename in enumerate(expert_names)}
-                return mg_loss(output, target, t_batch, domain_masks=dm, spatial_loss_mask=sm)['loss']
+
+                v_bare = None
+                v_ref_by_domain = None
+                captured = self._last_micro_inputs
+                self._last_micro_inputs = None
+                if abst_weight > 0.0 and captured is not None:
+                    x_mb, t_mb, cond_mb, cmask_mb, gates_mb = captured
+                    zero_gates = torch.zeros_like(gates_mb)
+                    v_bare = self._forward_abstention_ref(x_mb, t_mb, cond_mb, cmask_mb, zero_gates)
+                    if abst_mode == 'per_member' and len(expert_names) > 1:
+                        v_ref_by_domain = {}
+                        for e_idx, ename in enumerate(expert_names):
+                            wo_gates = gates_mb.clone()
+                            wo_gates[:, e_idx] = 0.0
+                            v_ref_by_domain[ename] = self._forward_abstention_ref(
+                                x_mb, t_mb, cond_mb, cmask_mb, wo_gates
+                            )
+
+                res = mg_loss(
+                    output,
+                    target,
+                    t_batch,
+                    domain_masks=dm,
+                    spatial_loss_mask=sm,
+                    v_ref=v_bare,
+                    v_ref_by_domain=v_ref_by_domain,
+                    sample_weights=sw,
+                )
+                self.last_loss_metrics = {
+                    'loss': float(res['loss'].detach().item()),
+                    'base_loss': float(res['base_loss'].detach().item()),
+                    'abstention_loss': float(res['abstention_loss'].detach().item()),
+                    'outside_drift_l2': float(res['outside_drift_l2']),
+                    'domain_losses': {k: float(v.detach().item()) for k, v in res['domain_losses'].items()},
+                    'domain_abstention_losses': {
+                        k: float(v.detach().item()) for k, v in res['domain_abstention_losses'].items()
+                    },
+                }
+                return res['loss']
 
             target, mask = label[:2]
+            sw = label[2] if len(label) >= 3 else None
             with torch.autocast('cuda', enabled=False):
                 out_f = output.float()
                 tgt_f = target.to(device=out_f.device, dtype=torch.float32)
+                sw_f = sw.to(device=out_f.device, dtype=torch.float32).reshape(out_f.shape[0]) if sw is not None else None
                 if huber_delta is not None:
                     per_elem = F.huber_loss(out_f, tgt_f, reduction='none', delta=float(huber_delta))
                 elif smooth_l1_beta is not None:
@@ -720,22 +840,28 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                     m_f = mask.to(device=out_f.device, dtype=torch.float32)
                     per_elem = per_elem * m_f
                     if norm_mask:
-                        if per_sample_norm:
-                            loss = (
-                                per_elem.mean(dim=(1, 2, 3))
-                                / m_f.mean(dim=(1, 2, 3)).clamp_min(1e-6)
-                            ).mean()
+                        if per_sample_norm or sw_f is not None:
+                            loss_b = per_elem.mean(dim=(1, 2, 3)) / m_f.mean(dim=(1, 2, 3)).clamp_min(1e-6)
+                            loss = (loss_b * sw_f).mean() if sw_f is not None else loss_b.mean()
                         else:
                             loss = per_elem.mean() / m_f.mean().clamp_min(1e-6)
                     else:
-                        loss = per_elem.mean()
+                        if sw_f is not None:
+                            loss = (per_elem.mean(dim=(1, 2, 3)) * sw_f).mean()
+                        else:
+                            loss = per_elem.mean()
                 else:
-                    loss = per_elem.mean()
+                    if sw_f is not None:
+                        loss = (per_elem.mean(dim=(1, 2, 3)) * sw_f).mean()
+                    else:
+                        loss = per_elem.mean()
 
                 if grad_weight > 0.0:
-                    dx = F.mse_loss(out_f[:, :, :, 1:] - out_f[:, :, :, :-1], tgt_f[:, :, :, 1:] - tgt_f[:, :, :, :-1])
-                    dy = F.mse_loss(out_f[:, :, 1:, :] - out_f[:, :, :-1, :], tgt_f[:, :, 1:, :] - tgt_f[:, :, :-1, :])
-                    loss = loss + grad_weight * 0.5 * (dx + dy)
+                    dx_b = ((out_f[:, :, :, 1:] - out_f[:, :, :, :-1]) - (tgt_f[:, :, :, 1:] - tgt_f[:, :, :, :-1])).pow(2).mean(dim=(1, 2, 3))
+                    dy_b = ((out_f[:, :, 1:, :] - out_f[:, :, :-1, :]) - (tgt_f[:, :, 1:, :] - tgt_f[:, :, :-1, :])).pow(2).mean(dim=(1, 2, 3))
+                    g_b = 0.5 * (dx_b + dy_b)
+                    g_term = (g_b * sw_f).mean() if sw_f is not None else g_b.mean()
+                    loss = loss + grad_weight * g_term
             return loss
 
         return loss_fn
@@ -950,7 +1076,15 @@ class UnifiedFlowDiTPipeline(BasePipeline):
 
 
 class InitialLayer(nn.Module):
-    def __init__(self, model, patch_size: int = 2, has_mask_experts: bool = False, autocast_dtype: Optional[torch.dtype] = None):
+    def __init__(
+        self,
+        model,
+        patch_size: int = 2,
+        has_mask_experts: bool = False,
+        autocast_dtype: Optional[torch.dtype] = None,
+        owner_pipeline=None,
+        capture_abstention_inputs: bool = False,
+    ):
         super().__init__()
         self.patch_in = model.patch_in
         self.time_embed = model.time_embed
@@ -958,10 +1092,22 @@ class InitialLayer(nn.Module):
         self.has_mask_experts = bool(has_mask_experts)
         self.autocast_dtype = autocast_dtype
         self.model = [model]
+        self._owner = [owner_pipeline] if owner_pipeline is not None else []
+        self.capture_abstention_inputs = bool(capture_abstention_inputs)
 
     def forward(self, inputs):
         if self.has_mask_experts:
             x, t, cond, cond_mask, expert_gates = inputs
+            if self.capture_abstention_inputs and self._owner:
+                owner = self._owner[0]
+                if not getattr(owner, '_in_abstention_ref_pass', False):
+                    owner._last_micro_inputs = (
+                        x.detach(),
+                        t.detach(),
+                        cond.detach(),
+                        cond_mask.detach() if cond_mask is not None else None,
+                        expert_gates.detach(),
+                    )
         else:
             x, t, cond, cond_mask = inputs
             expert_gates = None

@@ -285,7 +285,7 @@ class SizeBucketDataset:
         # CONTENT of the remaining columns (caption / num_repeats / scene_bucket EXCLUDED)
         # so the latents cache is encoded once and reused across caption sets and scene
         # bucketing manifest edits.
-        drop = {'caption', 'num_repeats', 'scene_bucket'}
+        drop = {'caption', 'num_repeats', 'scene_bucket', 'sample_weight'}
         cols = [c for c in self.metadata_dataset.column_names if c not in drop]
         return Hasher.hash(self.metadata_dataset.select_columns(cols).to_dict())
 
@@ -308,19 +308,13 @@ class SizeBucketDataset:
         )
         assert len(self.latent_dataset) == len(self.metadata_dataset), (len(self.latent_dataset), len(self.metadata_dataset))
 
-        # iteration_order is caption/repeats/scene_bucket dependent and cheap to rebuild; key it on
+        # iteration_order is caption/repeats/scene_bucket/sample_weight dependent and cheap to rebuild; key it on
         # the FULL metadata fingerprint so editing the manifest rebuilds only this (latents stay).
         io_key = self.metadata_dataset._fingerprint
         iteration_order_cache_dir = self.cache_dir / f'iteration_order_{io_key}'
 
         if regenerate_cache or not iteration_order_cache_dir.exists() or not trust_cache:
             print('Building iteration order')
-            # image_spec-keyed latents index: read the image_spec of each cached row from
-            # the latent cache itself, so latents_idx points to wherever each image's latent
-            # actually lives. This makes the latent cache ORDER-INDEPENDENT -- required for
-            # the 4-GPU data-parallel cache path, which merges per-rank shards in an order
-            # that need not match metadata_dataset. Falls back to metadata order for cache
-            # backends that don't expose image_specs() (legacy sqlite cache).
             if hasattr(self.latent_dataset, 'image_specs'):
                 cached_specs = self.latent_dataset.image_specs()
                 image_spec_to_latents_idx = {tuple(spec): i for i, spec in enumerate(cached_specs)}
@@ -333,15 +327,14 @@ class SizeBucketDataset:
                     for i, image_spec in enumerate(self.metadata_dataset['image_spec'])
                 }
 
-            # Per-row repeats (from a bucket manifest) are applied HERE by emitting each
-            # entry num_repeats times across spread passes, instead of replicating captions
-            # in the metadata (which would have re-fingerprinted the latents cache).
             has_repeats = 'num_repeats' in self.metadata_dataset.column_names
             has_scene_bucket = 'scene_bucket' in self.metadata_dataset.column_names
+            has_sample_weight = 'sample_weight' in self.metadata_dataset.column_names
             sel = (
                 ['image_spec', 'caption']
                 + (['num_repeats'] if has_repeats else [])
                 + (['scene_bucket'] if has_scene_bucket else [])
+                + (['sample_weight'] if has_sample_weight else [])
             )
 
             equal_num_captions = True
@@ -354,9 +347,6 @@ class SizeBucketDataset:
                 num_captions = n
 
             if equal_num_captions:
-                # Pass-spread repeat layout: pass r emits every entry with rep > r in the
-                # shuffled metadata order. Preserves sequential disk locality while preventing
-                # back-to-back duplicate copies of the same image in one micro-batch.
                 per_cap_items = [[] for _ in range(num_captions)]
                 max_rep = 1
                 seed = 0
@@ -365,14 +355,15 @@ class SizeBucketDataset:
                     captions = example['caption']
                     rep = int(example['num_repeats']) if has_repeats else 1
                     sb = str(example['scene_bucket']) if (has_scene_bucket and example['scene_bucket'] is not None) else 'default'
+                    sw = float(example['sample_weight']) if (has_sample_weight and example['sample_weight'] is not None) else 1.0
                     if rep > max_rep:
                         max_rep = rep
                     shuffle_with_seed(captions, seed)
                     seed += 1
                     latents_idx = image_spec_to_latents_idx[tuple(image_spec)]
                     for i, caption in enumerate(captions):
-                        entry = (image_spec, latents_idx, caption, i, sb)
-                        per_cap_items[i].append((entry, rep))  # repeats reuse same caption_number -> same TE row
+                        entry = (image_spec, latents_idx, caption, i, sb, sw)
+                        per_cap_items[i].append((entry, rep))
                 iteration_order_list = []
                 for cap_items in per_cap_items:
                     for pass_idx in range(max_rep):
@@ -386,19 +377,22 @@ class SizeBucketDataset:
                     captions = example['caption']
                     rep = int(example['num_repeats']) if has_repeats else 1
                     sb = str(example['scene_bucket']) if (has_scene_bucket and example['scene_bucket'] is not None) else 'default'
+                    sw = float(example['sample_weight']) if (has_sample_weight and example['sample_weight'] is not None) else 1.0
                     latents_idx = image_spec_to_latents_idx[tuple(image_spec)]
                     for i, caption in enumerate(captions):
-                        entry = (image_spec, latents_idx, caption, i, sb)
+                        entry = (image_spec, latents_idx, caption, i, sb, sw)
                         iteration_order_list.extend([entry] * rep)
                 shuffle_with_seed(iteration_order_list, 42)
 
             iteration_order_dict = defaultdict(list)
-            for image_spec, latents_idx, caption, caption_number, scene_bucket in iteration_order_list:
+            for image_spec, latents_idx, caption, caption_number, scene_bucket, sample_weight in iteration_order_list:
                 iteration_order_dict['image_spec'].append(image_spec)
                 iteration_order_dict['latents_idx'].append(latents_idx)
                 iteration_order_dict['caption'].append(caption)
                 iteration_order_dict['caption_number'].append(caption_number)
                 iteration_order_dict['scene_bucket'].append(scene_bucket)
+                if has_sample_weight:
+                    iteration_order_dict['sample_weight'].append(sample_weight)
             iteration_order = datasets.Dataset.from_dict(iteration_order_dict)
             iteration_order.save_to_disk(str(iteration_order_cache_dir))
             del iteration_order
@@ -450,6 +444,8 @@ class SizeBucketDataset:
             emb_dict = uncond_ds[0] if use_uncond else ds.get_text_embeddings(tuple(entry['image_spec']), entry['caption_number'])
             ret.update(emb_dict)
         ret['caption'] = caption
+        if 'sample_weight' in entry:
+            ret['sample_weight'] = torch.tensor(float(entry['sample_weight']), dtype=torch.float32)
         return ret
 
     def __len__(self):
@@ -1243,6 +1239,9 @@ class ParquetDirectoryDataset(DirectoryDataset):
             or str(self.dataset_config.get('scene_batch_mode', 'legacy')).lower() != 'legacy'
             or bool(self.directory_config.get('scene_bucket'))
         )
+        use_weight_col = (
+            self.bucket_manifest is not None and bool(getattr(self.bucket_manifest, 'has_sample_weights', False))
+        )
         d = {
             'image_spec': [],
             'mask_file': [],
@@ -1254,6 +1253,8 @@ class ParquetDirectoryDataset(DirectoryDataset):
         }
         if use_scene_col:
             d['scene_bucket'] = []
+        if use_weight_col:
+            d['sample_weight'] = []
         n_total = n_skipped_caption = n_skipped_bucket = 0
         default_bucket = str(self.directory_config.get('scene_bucket', self.path.name))
         for row in iter_parquet_rows(self.source):
@@ -1266,12 +1267,13 @@ class ParquetDirectoryDataset(DirectoryDataset):
                     n_skipped_caption += 1
                     continue
                 captions = ['']
-            # Per-row repeats & scene_bucket from an optional bucket manifest are excluded
+            # Per-row repeats, scene_bucket & sample_weight from an optional bucket manifest are excluded
             # from the latents-cache identity fingerprint so editing the manifest NEVER
             # re-encodes VAE latents.
             key = row.get('key')
             repeats = int(self.bucket_manifest.repeats_for(key)) if self.bucket_manifest is not None else 1
             sb = (self.bucket_manifest.bucket_for(key) if self.bucket_manifest is not None else None) or default_bucket
+            sw = float(self.bucket_manifest.weight_for(key)) if use_weight_col else 1.0
             w, h = row['width'], row['height']
             if w is None or h is None or w <= 0 or h <= 0:
                 n_skipped_bucket += 1
@@ -1297,6 +1299,8 @@ class ParquetDirectoryDataset(DirectoryDataset):
             d['num_repeats'].append(repeats)
             if use_scene_col:
                 d['scene_bucket'].append(str(sb))
+            if use_weight_col:
+                d['sample_weight'].append(float(sw))
             d['ar_bucket'].append(ar_bucket)
             d['size_bucket'].append(size_bucket)
             d['is_video'].append(False)
@@ -1459,9 +1463,10 @@ class Dataset:
             for k in ex:
                 if k.startswith('mask_'):
                     domain_mask_keys.add(k)
+        has_any_sw = any('sample_weight' in ex for ex in examples)
         for key in examples[0]:
-            if key == 'mask' or key in domain_mask_keys:
-                continue  # masks are handled specially below
+            if key == 'mask' or key in domain_mask_keys or key == 'sample_weight':
+                continue  # masks and sample_weight are handled specially below
             features = [example[key] for example in examples]
             if torch.is_tensor(features[0]):
                 shape = features[0].shape
@@ -1469,6 +1474,13 @@ class Dataset:
                     # if we can form a single batched tensor, do it
                     features = torch.stack(features)
             ret[key] = features
+        if has_any_sw:
+            ret['sample_weight'] = torch.stack([
+                example['sample_weight'].float().reshape(())
+                if ('sample_weight' in example and torch.is_tensor(example['sample_weight']))
+                else torch.tensor(float(example.get('sample_weight', 1.0)), dtype=torch.float32)
+                for example in examples
+            ])
         # Per-domain masks (`mask_<domain>`): missing entries mean domain absent -> zero-fill (NEVER ones!)
         for mkey in sorted(domain_mask_keys):
             dmasks = [example.get(mkey, None) for example in examples]
