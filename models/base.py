@@ -6,7 +6,14 @@ import os
 import sys
 from collections import defaultdict
 import types
-sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
+_repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+_comfy_root = os.path.join(_repo_root, 'submodules', 'ComfyUI')
+if _comfy_root not in sys.path:
+    sys.path.insert(0, _comfy_root)
+if _repo_root not in sys.path or sys.path.index(_repo_root) > sys.path.index(_comfy_root):
+    if _repo_root in sys.path:
+        sys.path.remove(_repo_root)
+    sys.path.insert(0, _repo_root)
 
 import peft
 import torch
