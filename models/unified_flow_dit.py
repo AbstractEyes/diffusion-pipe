@@ -433,6 +433,20 @@ class UnifiedFlowDiTPipeline(BasePipeline):
                 se_fields = set(LuciaSceneDocumentEncoderConfig.__dataclass_fields__.keys())
                 se_kwargs = {k: v for k, v in se_meta.items() if k in se_fields}
                 model.attach_scene_encoder(LuciaSceneDocumentEncoderConfig(**se_kwargs))
+            i3d_keys = [k for k in cleaned if k.startswith(('imprint3d_encoder.', 'imprint3d_injectors.'))]
+            if i3d_keys and not model.has_imprint3d:
+                from geofractal.model.unified_flow_dit import CoreImprint3DConfig
+                i3d_meta = cfg_src.get('attached_imprint3d') or {}
+                i3d_fields = set(CoreImprint3DConfig.__dataclass_fields__.keys())
+                i3d_kwargs = {k: v for k, v in i3d_meta.items() if k in i3d_fields}
+                model.attach_imprint3d(CoreImprint3DConfig(**i3d_kwargs), dtype=torch.float32)
+            sbb_keys = [k for k in cleaned if k.startswith('scene_blob_bridge.')]
+            if sbb_keys and not model.has_scene_blob_bridge:
+                from geofractal.model.unified_flow_dit import SceneBlobBridgeConfig
+                sbb_meta = cfg_src.get('attached_scene_blob_bridge') or {}
+                sbb_fields = set(SceneBlobBridgeConfig.__dataclass_fields__.keys())
+                sbb_kwargs = {k: v for k, v in sbb_meta.items() if k in sbb_fields}
+                model.attach_scene_blob_bridge(SceneBlobBridgeConfig(**sbb_kwargs), dtype=torch.float32)
             strict = bool(self.model_config.get('strict_load', True))
             model.load_state_dict(cleaned, strict=strict)
 

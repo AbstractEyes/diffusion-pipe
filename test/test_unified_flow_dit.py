@@ -758,6 +758,53 @@ def test_differential_muon_lrs_for_scene_blob_bridge():
     print('test_differential_muon_lrs_for_scene_blob_bridge OK')
 
 
+def test_autoload_v2_imprint3d_and_scene_blob_bridge_checkpoint():
+    """Verify load_diffusion_model auto-attaches CoreImprint3D + ZeroBornSceneBlobBridge from V2 bundles."""
+    from geofractal.model.unified_flow_dit import (
+        CoreImprint3DConfig,
+        SceneBlobBridgeConfig,
+        UnifiedFlowDiT,
+        UnifiedFlowDiTConfig,
+        export_hf_automodel,
+    )
+
+    dit_cfg = UnifiedFlowDiTConfig(
+        patch_dim=16, hidden_dim=64, cond_dim=32, num_layers=4, num_heads=4,
+        mlp_ratio=2.0, phase_pairs=8, layer_modes=('chordal', 'softmax', 'chordal', 'softmax'),
+        find_layers=(1, 3), flow_shift=3.1,
+    )
+    src = UnifiedFlowDiT(dit_cfg)
+    src.attach_cond_bridge(bridge_dim=64, num_layers=1, num_heads=4, mlp_ratio=2.0)
+    src.attach_imprint3d(CoreImprint3DConfig(in_channels=16, inner_dim=32, patch_size=2, encoder_layers=1))
+    src.attach_scene_blob_bridge(SceneBlobBridgeConfig(imprint3d_dim=32, scene_dim=32, attn_dim=32, num_heads=4, max_clusters=4))
+    with torch.no_grad():
+        src.scene_blob_bridge.s2b_out_proj.weight.fill_(0.05)
+
+    with tempfile.TemporaryDirectory() as td:
+        export_hf_automodel(src, Path(td), grid_size=4, patch_side=2, latent_channels=4, latent_patch_size=2)
+        cfg = {
+            'model': {
+                'type': 'unified_flow_dit',
+                'pretrained_path': td,
+                'dtype': torch.float32,
+                'autocast_dtype': torch.float32,
+                'load_vae': False,
+                'load_text_encoder': False,
+                'strict_load': True,
+            },
+            'optimizer': {'type': 'muon_adam_readout', 'lr': 1e-4, 'muon_lr': 3e-4, 'weight_decay': 0.0},
+        }
+        pipe = UnifiedFlowDiTPipeline(cfg)
+        pipe.load_diffusion_model()
+        assert pipe.transformer.has_imprint3d, 'imprint3d was not auto-attached!'
+        assert pipe.transformer.has_scene_blob_bridge, 'scene_blob_bridge was not auto-attached!'
+        assert torch.allclose(
+            pipe.transformer.scene_blob_bridge.s2b_out_proj.weight,
+            src.scene_blob_bridge.s2b_out_proj.weight,
+        )
+    print('test_autoload_v2_imprint3d_and_scene_blob_bridge_checkpoint OK')
+
+
 ALL = [
     test_to_layers_matches_unified_flow_dit_forward_square_and_rect,
     test_algebraic_x0_and_grad_loss_equivalence,
@@ -769,6 +816,7 @@ ALL = [
     test_bfloat16_trunk_with_fp32_readout_and_mask_experts,
     test_differential_muon_lrs_for_core_imprint3d,
     test_differential_muon_lrs_for_scene_blob_bridge,
+    test_autoload_v2_imprint3d_and_scene_blob_bridge_checkpoint,
 ]
 
 if __name__ == '__main__':
